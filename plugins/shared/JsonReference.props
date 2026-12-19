@@ -1,0 +1,10 @@
+<Project>
+  <!-- Use the same assembly for compiling the plugin and exercising packaged DLLs. -->
+  <ItemGroup>
+    <Reference Include="Newtonsoft.Json" Condition="Exists('$(GameManagedDir)/Newtonsoft.Json.dll')">
+      <HintPath>$(GameManagedDir)/Newtonsoft.Json.dll</HintPath>
+      <Private Condition="'$(OutputType)' != 'Exe'">false</Private>
+    </Reference>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" Condition="!Exists('$(GameManagedDir)/Newtonsoft.Json.dll')" />
+  </ItemGroup>
+</Project>

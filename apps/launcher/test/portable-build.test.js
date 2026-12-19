@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +26,11 @@ test('Windows portable ZIP runs standalone and the EXE preserves arguments', { s
   await mkdir(path.join(output, 'apps/web/node_modules'), { recursive: true });
   await writeFile(path.join(output, 'apps/web/node_modules/stale.js'), 'stale');
   const build = fileURLToPath(new URL('../../../deploy/build-launcher.ps1', import.meta.url));
-  await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', build, '-OutputDir', output]);
+  const built = await exec('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', build, '-OutputDir', output]);
+  const zip = path.join(dir, `ModPlatformLauncher-${LAUNCHER_VERSION}-win32.zip`);
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(zip)) hash.update(chunk);
+  assert.equal(built.stdout.match(/^SHA-256: ([a-f0-9]{64})$/m)?.[1], hash.digest('hex'));
 
   const publish = fileURLToPath(new URL('../../../deploy/publish-platform.js', import.meta.url));
   const client = path.join(dir, 'client');
@@ -38,7 +44,7 @@ test('Windows portable ZIP runs standalone and the EXE preserves arguments', { s
   assert.equal(JSON.parse(packed.stdout).skipped, 'pack-only');
 
   const portable = path.join(dir, 'Portable & Test');
-  const entries = await extractZipFile(path.join(dir, `ModPlatformLauncher-${LAUNCHER_VERSION}-win32.zip`), portable);
+  const entries = await extractZipFile(zip, portable);
   for (const { name } of entries) {
     assert.doesNotMatch(name, /node_modules|LauncherStub|\/test\/|apps\/(web|agent)\/|apps\/api\/src\/server\.js/);
   }

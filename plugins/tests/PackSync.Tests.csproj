@@ -13,8 +13,6 @@
     <Reference Include="BouncyCastle.Cryptography" Condition="'$(PluginPackageDir)' != ''">
       <HintPath>$(PluginPackageDir)/ModPlatformServer/BouncyCastle.Cryptography.dll</HintPath>
     </Reference>
-    <Reference Include="Newtonsoft.Json" Condition="Exists('$(GameManagedDir)/Newtonsoft.Json.dll')">
-      <HintPath>$(GameManagedDir)/Newtonsoft.Json.dll</HintPath>
-    </Reference>
   </ItemGroup>
+  <Import Project="../shared/JsonReference.props" />
 </Project>

@@ -94,7 +94,18 @@ try {
 } finally {
   $archive.Dispose()
 }
-$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+# Windows PowerShell launched under pwsh may not load the Get-FileHash module.
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $stream = [IO.File]::OpenRead($zip)
+  try {
+    $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+  } finally {
+    $stream.Dispose()
+  }
+} finally {
+  $sha.Dispose()
+}
 Write-Host "Portable launcher folder: $OutputDir"
 Write-Host "Signed-update ZIP: $zip"
 Write-Host "SHA-256: $hash"

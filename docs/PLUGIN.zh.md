@@ -61,7 +61,7 @@ E:\Project\artifacts\plugins\ModPlatformServer
 
 优先使用 .NET SDK 8 或更高版本。脚本核对 `PluginIdentity.cs` 与 `project-versions.json` 及命令行参数，若不一致就停止，不会重写源码。`-OutDir` 可指定独立的打包目录，勿指向游戏 `Mods`。中间产物使用临时目录。
 
-SDK 模式需游戏的 `Assembly-CSharp.dll`、`LogLibrary.dll`、`UnityEngine.CoreModule.dll` 和 `Newtonsoft.Json.dll`（游戏提供，不随插件分发）。`deploy/fetch-game-managed.ps1` 的缓存和 `GAME_MANAGED_URL` 压缩包均需这四个文件。首次构建会从 NuGet 还原 Bouncy Castle，并将其 `netstandard2.0` DLL 和 MIT 许可证一起复制到两端。
+SDK 模式要求 `GAME_MANAGED_URL` 引用包或本地 `Managed` 目录包含 `Assembly-CSharp.dll`、`LogLibrary.dll` 和 `UnityEngine.CoreModule.dll`。建议同时提供游戏自带的 `Newtonsoft.Json.dll`；旧引用包缺少它时，SDK 编译与成品测试改用 NuGet 的 Newtonsoft.Json 13.0.4。运行时仍使用游戏提供的 JSON 库，不随插件分发。首次构建会从 NuGet 还原 Bouncy Castle，并将其 `netstandard2.0` DLL 和 MIT 许可证一起复制到两端。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `

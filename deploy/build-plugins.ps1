@@ -16,9 +16,10 @@ if (-not $ClientGameVersion) { $ClientGameVersion = [string]$projectVersions.cli
 if (-not $ServerGameVersion) { $ServerGameVersion = [string]$projectVersions.serverGameVersion }
 if (-not $SteamBuildId) { $SteamBuildId = [string]$projectVersions.steamBuildId }
 $GameManagedDir = (Resolve-Path -LiteralPath $GameManagedDir).Path
-foreach ($dll in @("Assembly-CSharp.dll", "LogLibrary.dll", "UnityEngine.CoreModule.dll", "Newtonsoft.Json.dll")) {
+foreach ($dll in @("Assembly-CSharp.dll", "LogLibrary.dll", "UnityEngine.CoreModule.dll")) {
   if (!(Test-Path -LiteralPath (Join-Path $GameManagedDir $dll) -PathType Leaf)) { throw "Missing game reference: $GameManagedDir\$dll" }
 }
+$hasGameJson = Test-Path -LiteralPath (Join-Path $GameManagedDir "Newtonsoft.Json.dll") -PathType Leaf
 $output = if ($OutDir) { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $root "artifacts\plugins" }
 $serverOutput = Join-Path $output "ModPlatformServer"
 $clientOutput = Join-Path $output "ModPlatformClient"
@@ -74,6 +75,7 @@ $build = Join-Path ([IO.Path]::GetTempPath()) ("modplatform-build-" + [Guid]::Ne
 New-Item -ItemType Directory -Path $build | Out-Null
 try {
   if (!$CscPath -and (Get-Command dotnet -ErrorAction SilentlyContinue) -and (dotnet --list-sdks | Where-Object { $_ -match '^(\d+)\.' -and [int]$Matches[1] -ge 8 })) {
+    if (!$hasGameJson) { Write-Host "Using NuGet Newtonsoft.Json for compilation only; the game supplies it at runtime." }
     foreach ($side in @("Server", "Client")) {
       dotnet build "$root\plugins\$($side.ToLowerInvariant())\ModPlatform.$side.csproj" -c $Configuration --artifacts-path $build "-p:GameManagedDir=$GameManagedDir"
       if ($LASTEXITCODE -ne 0) { throw "$side plugin compilation failed." }
@@ -91,6 +93,7 @@ try {
   } else {
     # Requires modern Roslyn, the complete game Managed folder, and a restored package.
     # Framework v4's inbox C# compiler cannot compile this project's language features.
+    if (!$hasGameJson) { throw "Roslyn requires the full game Managed directory including Newtonsoft.Json.dll. Use .NET SDK 8+ for minimal references." }
     if (!$CscPath) { $CscPath = (Get-Command csc.exe -ErrorAction SilentlyContinue).Source }
     if (!$CscPath -or !(Test-Path -LiteralPath $CscPath)) { throw "Install .NET SDK 8+ or specify -CscPath pointing to Roslyn." }
     $nuget = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $HOME ".nuget\packages" }

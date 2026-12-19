@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Keep Chromium's native dependencies on a supported Playwright image.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,6 +28,9 @@ jobs:
           npm ci
           npm run build
           npm run typecheck
+      - name: Install Chromium and run browser tests
+        working-directory: apps/web
+        run: |
           npx playwright install --with-deps chromium
           npm run test:e2e
 
@@ -138,7 +142,7 @@ jobs:
       - name: Build client and server plugins
         shell: pwsh
         run: ./deploy/build-plugins.ps1 -GameManagedDir (Resolve-Path ".ci/7dtd-managed").Path
-      - name: Test packaged DLLs, game JSON reference and BouncyCastle license
+      - name: Test packaged DLLs, JSON dependency and BouncyCastle license
         shell: pwsh
         run: |
           $managed = (Resolve-Path ".ci/7dtd-managed").Path

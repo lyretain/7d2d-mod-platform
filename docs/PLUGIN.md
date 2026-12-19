@@ -61,7 +61,7 @@ After install, edit the platform URL, game version, server id, and server token 
 
 The script prefers .NET SDK 8 or newer. It checks `PluginIdentity.cs` against `project-versions.json` and CLI overrides, stopping on mismatches without editing source. Use `-OutDir` for a separate package directory, never the live `Mods` directory. Intermediate builds use a temporary directory.
 
-SDK builds require `Assembly-CSharp.dll`, `LogLibrary.dll`, `UnityEngine.CoreModule.dll`, and `Newtonsoft.Json.dll` from the game. The cache used by `deploy/fetch-game-managed.ps1` and any `GAME_MANAGED_URL` archive must contain all four. The game supplies Newtonsoft.Json; do not redistribute it. The build restores Bouncy Castle from NuGet and copies the `netstandard2.0` DLL and upstream MIT license into both packages.
+SDK builds require `Assembly-CSharp.dll`, `LogLibrary.dll` and `UnityEngine.CoreModule.dll` in the `GAME_MANAGED_URL` archive or local `Managed` directory. Include the game's `Newtonsoft.Json.dll` when available. With older three-file bundles the SDK and packaged tests use Newtonsoft.Json 13.0.4 from NuGet. The game still supplies the JSON library at runtime; neither plugin ships it. The build restores Bouncy Castle from NuGet and copies the `netstandard2.0` DLL and upstream MIT license into both packages.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
