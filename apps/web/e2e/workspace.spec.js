@@ -376,6 +376,17 @@ test('searching a long pack list keeps the selected value; Escape clears search 
   await page.locator('[data-tab="servers"]').click();
   const legacySearch = page.locator('#serverPackId-search');
   await legacySearch.fill('pack-11');
+  // Exercise the same two responses as showTab('servers'), deliberately
+  // completing them between typing the query and confirming the match.
+  await page.evaluate(() => window.loadServers({ silent: true }));
+  await expect(legacySearch).toHaveValue('pack-11');
+  await page.evaluate(() => window.loadPacks({ silent: true }));
+  await expect(legacySearch).toHaveValue('pack-11');
+  await expect(page.locator('#serverPackId option:not([hidden]):not([value=""])')).toHaveCount(1);
   await legacySearch.press('Enter');
+  await expect(page.locator('#serverPackId')).toHaveValue('pack-11');
+  await expect(legacySearch).toHaveValue('');
+  await expect(page.locator('#serverPackId option[hidden]')).toHaveCount(0);
+  await page.evaluate(() => window.loadPacks({ silent: true }));
   await expect(page.locator('#serverPackId')).toHaveValue('pack-11');
 });

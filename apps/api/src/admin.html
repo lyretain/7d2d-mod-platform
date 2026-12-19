@@ -982,13 +982,15 @@ async function loadWorkshop(opts) {
   } catch (e) { show(e.message); }
 }
 
-function fillWorkshopPackSelect() {
+function fillWorkshopPackSelect(reset = false) {
   const el = document.getElementById('workshopPackId');
   if (!el) return;
+  const keep = reset ? '' : el.value;
   el.innerHTML = '<option value="">' + esc(t('pack.select')) + '</option>' + catalogPacks.map((pack) =>
     '<option value="' + esc(pack.id) + '">' + esc(packOptionLabel(pack)) + '</option>'
   ).join('');
-  updatePackSearch(el);
+  if (keep && catalogPacks.some(pack => pack.id === keep)) el.value = keep;
+  updatePackSearch(el, reset);
 }
 
 function refreshWorkshopDialogCopy() {
@@ -1010,7 +1012,7 @@ function openWorkshopDialog(mode) {
     if (!workshopPackGame.value) workshopPackGame.value = (workshopGame && workshopGame.value) || (workshopCart[0].gameVersions || [])[0] || '';
     workshopPublish.checked = true;
   } else {
-    fillWorkshopPackSelect();
+    fillWorkshopPackSelect(true);
     workshopPublish.checked = false;
   }
   workshopDialog.hidden = false;
@@ -1053,7 +1055,7 @@ function packOptionLabel(pack) {
   return (pack.name || pack.id) + (pack.packVersion != null ? ' · v' + pack.packVersion : '');
 }
 
-function updatePackSearch(select) {
+function updatePackSearch(select, reset = false) {
   const id = select.id + '-search';
   let search = document.getElementById(id);
   if (catalogPacks.length <= 8 && !search) return;
@@ -1084,7 +1086,9 @@ function updatePackSearch(select) {
   search.hidden = catalogPacks.length <= 8;
   search.placeholder = t('control.search', { field: select.labels[0].textContent });
   search.setAttribute('aria-label', search.placeholder);
-  search.value = '';
+  // A late response replaces the options, not the user's in-progress query.
+  if (reset || search.hidden) search.value = '';
+  if (search.value) search.oninput();
 }
 
 function fillPackSelects(selected) {
@@ -1093,13 +1097,14 @@ function fillPackSelects(selected) {
   ['serverPackId', 'releasePackId'].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
-    const keep = selected[id] !== undefined ? selected[id] : el.value;
+    const explicit = selected[id] !== undefined;
+    const keep = explicit ? selected[id] : el.value;
     const empty = id === 'serverPackId' ? t('pack.selectPublished') : t('pack.select');
     el.innerHTML = '<option value="">' + empty + '</option>' + catalogPacks.map((pack) =>
       '<option value="' + esc(pack.id) + '">' + esc(packOptionLabel(pack)) + '</option>'
     ).join('');
     if (keep && [...el.options].some((opt) => opt.value === keep)) el.value = keep;
-    updatePackSearch(el);
+    updatePackSearch(el, explicit);
   });
 }
 
@@ -1451,7 +1456,6 @@ function paint(data) {
     if (data.packId) fillPackSelects({ releasePackId: data.packId });
   });
   if (data.servers) {
-    fillPackSelects();
     table('list-servers', data.servers, ['id', 'name', 'packId', 'publicAddress', 'online', 'acceptingPlayers', 'lastSeenAt'], (r) => {
       serverId.value = r.id || '';
       serverName.value = r.name || '';
