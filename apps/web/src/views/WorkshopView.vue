@@ -1,33 +1,54 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onScopeDispose, ref, shallowRef, watch } from 'vue';
+import { computed, defineAsyncComponent, onMounted, onScopeDispose, ref, shallowRef, useTemplateRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api/client';
-import { ArrowLeft, Boxes, Check, ChevronRight, Package, Plus, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-vue-next';
+import { ArrowLeft, Boxes, LayoutGrid, List, RefreshCw, Search, SlidersHorizontal, Upload, X } from 'lucide-vue-next';
 import UiModal from '../components/UiModal.vue';
+import UiChoice from '../components/UiChoice.vue';
+import UiSelect from '../components/UiSelect.vue';
 import { useLatestRequest } from '../composables/useLatestRequest';
+import { useSidebar } from '../composables/useSidebar';
 import { i18n, localeTag, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
-import { prettyBytes } from '../lib/format';
-import { catalog, invalidatePacks, loadMods, loadPacks, packOptionLabel, type ModRow } from '../stores/catalog';
+import { catalog, invalidatePacks, loadMods, loadPacks, packOptions, type ModRow } from '../stores/catalog';
 import { can } from '../stores/session';
 import { ensureAdult, isAdultMod, isAdultVerified } from '../stores/adult';
 import { showToast } from '../stores/toast';
-import R18Badge from '../components/R18Badge.vue';
+import WorkshopEntry from '../components/WorkshopEntry.vue';
+import SelectionDock from '../components/SelectionDock.vue';
 
 const WorkshopModView = defineAsyncComponent(() => import('./WorkshopModView.vue'));
 const search = useLatestRequest();
 const interaction = useLatestRequest();
+const { isDesktop } = useSidebar();
 const route = useRoute();
 const router = useRouter();
 const query = ref('');
 const game = ref('');
 const dll = ref('');
+const side = ref('');
+const r18Filter = ref('all');
 const sort = ref('name');
+const sorts = [
+  { id: 'name', label: 'ws.sortAll' },
+  { id: 'updated', label: 'ws.sortUpdated' },
+  { id: 'downloads', label: 'ws.popular' }
+];
+const views = ['grid', 'list'] as const;
+const view = ref<typeof views[number]>(localStorage.getItem('hordepin.workshopView') === 'list' ? 'list' : 'grid');
+watch(view, value => localStorage.setItem('hordepin.workshopView', value));
+const searchBox = useTemplateRef('searchBox');
 const mods = shallowRef<ModRow[]>([]);
 const loading = ref(true);
 const loadFailed = ref(false);
 const submitting = ref(false);
-const filtering = computed(() => !!(query.value || game.value || dll.value || r18Filter.value !== 'all'));
+const filters = computed(() => [
+  { control: game, label: game.value.trim() ? t('ws.selectGame', { version: game.value.trim() }) : '' },
+  { control: dll, label: dll.value ? t(dll.value === 'yes' ? 'ws.dllYes' : 'ws.dllNo') : '' },
+  { control: side, label: side.value ? t(`ws.${side.value}`) : '' },
+  { control: r18Filter, label: r18Filter.value !== 'all' ? t(`r18.${r18Filter.value}`) : '' }
+].filter(filter => filter.label));
+const filtering = computed(() => !!(query.value.trim() || filters.value.length));
 const filtersOpen = ref(false);
 const cart = ref<Array<{ modId: string; version: string; name: string; gameVersions: string[] }>>([]);
 const dialogOpen = ref(false);
@@ -36,7 +57,6 @@ const packName = ref('');
 const packGame = ref('');
 const packId = ref('');
 const publish = ref(true);
-const r18Filter = ref('all');
 let timer: ReturnType<typeof setTimeout> | undefined;
 const currentId = computed(() => String(route.params.id || ''));
 const modsById = computed(() => {
@@ -50,13 +70,14 @@ const cartHasSlots = computed(() => cart.value.some((item) => modsById.value.get
 const sorted = computed(() => {
   const collator = new Intl.Collator(localeTag());
   const rows = mods.value.filter((mod) => {
+    if (side.value && (mod.installSide || 'both') !== side.value) return false;
     const adult = isAdultMod(mod);
     if (r18Filter.value === 'hide' && adult) return false;
     if (r18Filter.value === 'only' && !adult) return false;
     return true;
   }).sort((a, b) => {
-    if (sort.value === 'downloads') return (b.downloads || 0) - (a.downloads || 0);
-    if (sort.value === 'updated') return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    if (sort.value === 'downloads' && a.downloads !== b.downloads) return (b.downloads || 0) - (a.downloads || 0);
+    if (sort.value === 'updated' && a.updatedAt !== b.updatedAt) return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
     return collator.compare(a.name || a.id, b.name || b.id);
   });
   return rows;
@@ -100,7 +121,18 @@ async function openDetails(mod: ModRow) {
 
 function clearCart() {
   cart.value = [];
+  packName.value = packGame.value = packId.value = '';
 }
+
+function focusSearch(event: KeyboardEvent) {
+  if (event.key !== '/' || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
+  if (event.target instanceof HTMLElement && event.target.closest('input, textarea, select, [contenteditable]')) return;
+  if (!searchBox.value?.getClientRects().length || document.querySelector('dialog[open], [aria-modal="true"]')) return;
+  event.preventDefault();
+  searchBox.value.focus();
+}
+onMounted(() => window.addEventListener('keydown', focusSearch));
+onScopeDispose(() => window.removeEventListener('keydown', focusSearch));
 
 function scheduleSearch() {
   search.cancel();
@@ -109,9 +141,15 @@ function scheduleSearch() {
 }
 
 function resetFilters() {
-  query.value = game.value = dll.value = '';
+  const reload = !!(query.value || game.value || dll.value);
+  query.value = game.value = dll.value = side.value = '';
   r18Filter.value = 'all';
-  void load({ silent: true });
+  if (reload) void load({ silent: true });
+}
+
+function removeFilter(filter: typeof filters.value[number]) {
+  filter.control.value = filter.control === r18Filter ? 'all' : '';
+  if (filter.control === game || filter.control === dll) void load({ silent: true });
 }
 
 async function load(opts?: { silent?: boolean }) {
@@ -219,19 +257,23 @@ onScopeDispose(() => clearTimeout(timer));
 <template>
   <div class="space-y-4" :data-lang="i18n.lang">
     <div :class="{ 'workspace-split': currentId }">
-      <section class="surface" :class="{ 'workspace-list workshop-list': currentId }" :aria-label="t('ws.browse')">
-        <div class="flex flex-wrap items-center gap-2 p-3 sm:p-4">
+      <section :class="{ 'surface workspace-list workshop-list': currentId }" :aria-label="t('ws.browse')">
+        <div class="search-bar flex items-center gap-2" :class="{ 'p-3': currentId }">
           <label class="relative min-w-24 flex-1">
-            <Search class="absolute top-3.5 left-3 text-gray-400" :size="16" aria-hidden="true"/>
-            <input v-model="query" type="search" class="input pl-9" :aria-label="t('ws.search')" :placeholder="t('ws.phSearch')" @input="scheduleSearch">
+            <Search class="pointer-events-none absolute top-3 left-3.5 text-gray-400" :size="19" aria-hidden="true"/>
+            <input ref="searchBox" v-model="query" type="search" class="input pl-11" :aria-label="t('ws.search')" aria-keyshortcuts="/" :placeholder="currentId || !isDesktop ? t('ws.search') : t('ws.phSearch')" @input="scheduleSearch">
+            <kbd v-if="!query && !currentId" aria-hidden="true" class="pointer-events-none absolute top-2.5 right-3 hidden size-6 place-items-center rounded border border-gray-700 text-sm text-gray-400 sm:grid">/</kbd>
           </label>
-          <button type="button" class="btn-secondary" :aria-label="t('ws.filters')" :aria-expanded="filtersOpen" aria-controls="workshop-filters" @click="filtersOpen = !filtersOpen">
-            <SlidersHorizontal :size="16" :class="{ 'text-brand-400': filtering || filtersOpen }"/>
+          <button type="button" class="btn-secondary shrink-0" :aria-label="t('ws.filters')" :aria-expanded="filtersOpen" aria-controls="workshop-filters" @click="filtersOpen = !filtersOpen">
+            <SlidersHorizontal :size="17" :class="{ 'text-brand-400': filters.length || filtersOpen }" aria-hidden="true"/>
             <span v-if="!currentId" class="hidden sm:block">{{ t('ws.filters') }}</span>
           </button>
-          <button type="button" class="icon-button" :aria-label="t('refresh')" :title="t('refresh')" :disabled="loading" @click="load()"><RefreshCw :size="17" :class="{ 'animate-spin': loading }"/></button>
+          <button type="button" class="icon-button" :aria-label="t('refresh')" :disabled="loading" @click="load()"><RefreshCw :size="17" :class="{ 'animate-spin': loading }" aria-hidden="true"/></button>
+          <router-link v-if="!currentId && can('catalog.write')" class="btn-primary shrink-0" to="/mods?create=1" :aria-label="t('ws.upload')">
+            <Upload :size="17" aria-hidden="true" /><span class="hidden sm:block">{{ t('ws.upload') }}</span>
+          </router-link>
         </div>
-        <div v-show="filtersOpen" id="workshop-filters" class="grid grid-cols-2 gap-3 px-4 pb-4" :class="currentId ? 'overflow-auto' : 'md:grid-cols-4'">
+        <div v-show="filtersOpen" id="workshop-filters" class="grid grid-cols-2 gap-3" :class="currentId ? 'overflow-auto px-3 pb-3' : 'surface mt-3 p-4 md:grid-cols-4'">
           <div>
             <label class="field" for="filter-game">{{ t('ws.game') }}</label>
             <input id="filter-game" v-model="game" class="input" :placeholder="t('ws.phGame')" @input="scheduleSearch">
@@ -245,11 +287,10 @@ onScopeDispose(() => clearTimeout(timer));
             </select>
           </div>
           <div>
-            <label class="field" for="filter-sort">{{ t('ws.sort') }}</label>
-            <select id="filter-sort" v-model="sort" class="input">
-              <option value="name">{{ t('ws.sortName') }}</option>
-              <option value="downloads">{{ t('ws.sortDownloads') }}</option>
-              <option value="updated">{{ t('ws.sortUpdated') }}</option>
+            <label class="field" for="filter-side">{{ t('ws.side') }}</label>
+            <select id="filter-side" v-model="side" class="input">
+              <option value="">{{ t('ws.all') }}</option>
+              <option v-for="value in ['both','client','server']" :key="value" :value="value">{{ t(`ws.${value}`) }}</option>
             </select>
           </div>
           <div>
@@ -261,66 +302,61 @@ onScopeDispose(() => clearTimeout(timer));
             </select>
           </div>
         </div>
-        <div class="flex min-h-11 items-center justify-between gap-2 border-y border-gray-800 bg-gray-950/30 px-4 text-xs text-gray-400">
-          <span role="status">{{ loading ? t('nav.loading') : loadFailed ? t('nav.loadError') : t('ws.found', { n: sorted.length }) }}</span>
-          <button v-if="filtering" class="min-h-11 text-brand-400" @click="resetFilters">{{ t('ws.reset') }}</button>
-          <router-link v-else-if="!currentId && can('catalog.write')" to="/mods" class="inline-flex min-h-11 items-center gap-2 text-brand-400">{{ t('nav.mods') }} <ChevronRight :size="14"/></router-link>
+        <div v-if="filters.length" class="mt-2 flex flex-wrap items-center gap-2 text-xs" :class="{ 'px-3 pb-2': currentId }">
+          <button v-for="filter in filters" :key="filter.label" type="button" class="chip min-h-9" @click="removeFilter(filter)">
+            <span class="truncate">{{ filter.label }}</span><X :size="14" class="shrink-0" aria-hidden="true"/>
+          </button>
+          <button type="button" class="min-h-11 px-1 text-gray-400 hover:text-white" @click="resetFilters">{{ t('ws.reset') }}</button>
         </div>
-        <div :class="{ 'workspace-list-body': currentId }" :aria-busy="loading">
-          <div v-if="loadFailed" class="p-6 text-center"><button class="btn-secondary" @click="load()">{{ t('nav.retry') }}</button></div>
-          <div v-else-if="!loading && !sorted.length" class="flex flex-col items-center gap-3 px-5 py-16 text-center">
+        <div v-if="!currentId" class="catalog-toolbar">
+          <div class="sorts" role="group" :aria-label="t('ws.sort')">
+            <button v-for="option in sorts" :key="option.id" type="button" :aria-pressed="sort === option.id" @click="sort = option.id">
+              {{ t(option.label) }}
+              <span v-if="option.id === 'name' && !loadFailed && !loading" class="count">{{ sorted.length }}</span>
+            </button>
+          </div>
+          <div class="views" role="group" :aria-label="t('ws.browse')">
+            <button v-for="mode in views" :key="mode" type="button" class="icon-button" :aria-label="t(`ws.${mode}`)" :aria-pressed="view === mode" @click="view = mode">
+              <component :is="mode === 'grid' ? LayoutGrid : List" :size="18" aria-hidden="true"/>
+            </button>
+          </div>
+        </div>
+        <p role="status" :class="currentId ? 'border-y border-gray-800 bg-gray-950/30 px-4 py-2 text-xs text-gray-400' : 'sr-only'">
+          {{ loading ? t('nav.loading') : loadFailed ? t('nav.loadError') : t('ws.found', { n: sorted.length }) }}
+        </p>
+        <div :class="currentId ? 'workspace-list-body' : view === 'grid' ? 'catalog-grid' : 'surface'" :aria-busy="loading">
+          <div v-if="loadFailed" class="col-span-full p-6 text-center">
+            <p class="mb-3 text-sm text-gray-400">{{ t('nav.loadError') }}</p>
+            <button class="btn-secondary" @click="load()">{{ t('nav.retry') }}</button>
+          </div>
+          <template v-else-if="loading && !mods.length">
+            <div v-for="n in 6" :key="n" class="surface animate-pulse p-4" aria-hidden="true">
+              <div class="mb-3 h-5 w-1/2 rounded bg-white/10"></div>
+              <div class="h-3 w-3/4 rounded bg-white/5"></div>
+              <div v-if="!currentId && view === 'grid'" class="mt-12 h-3 rounded bg-white/5"></div>
+            </div>
+          </template>
+          <div v-else-if="!sorted.length" class="col-span-full flex flex-col items-center gap-3 px-5 py-16 text-center">
             <Boxes class="mb-1 text-brand-500" :size="36" :stroke-width="1.5" />
             <h2 class="text-lg font-semibold">{{ filtering ? t('ws.none') : t('ws.first') }}</h2>
             <p v-if="!filtering" class="max-w-sm text-sm text-gray-400">{{ can('catalog.write') ? t('ws.firstHint') : t('ws.noneMods') }}</p>
             <button v-if="filtering" class="btn-secondary" @click="resetFilters">{{ t('ws.reset') }}</button>
             <a v-else class="btn-secondary mt-2" :href="`/guide?lang=${i18n.lang}`">{{ t('guide') }}</a>
           </div>
-          <div v-for="mod in sorted" :key="mod.id" class="mod-entry flex items-center gap-2 border-b border-gray-800 px-3 last:border-0 sm:px-4" :class="currentId === mod.id ? 'bg-brand-500/10' : 'hover:bg-white/[0.035]'">
-            <button type="button" class="flex min-w-0 flex-1 items-center gap-3 py-4 text-left" :aria-current="currentId === mod.id ? 'page' : undefined" @click="openDetails(mod)">
-              <span v-if="!currentId" class="grid size-11 shrink-0 place-items-center rounded-lg bg-white/5 text-brand-400">
-                <component :is="mod.contentSlots?.length ? Boxes : Package" :size="21"/>
-              </span>
-              <span class="min-w-0 flex-1 space-y-1">
-                <span class="flex items-center gap-2 text-sm font-semibold"><span class="truncate">{{ mod.name || mod.id }}</span><R18Badge v-if="isAdultMod(mod)" /></span>
-                <span class="block truncate text-xs text-gray-400">
-                  v{{ mod.latestVersion || '—' }} · {{ prettyBytes(mod.artifactSize || 0) }}
-                  <template v-if="mod.contentSlots?.length"> · {{ t('ws.slotCount', { n: Object.values(mod.contentCounts || {}).reduce((sum, n) => sum + n, 0) }) }}</template>
-                  <template v-if="!currentId && mod.author"> · {{ mod.author }}</template>
-                </span>
-              </span>
-              <template v-if="!currentId">
-                <span class="hidden max-w-36 truncate text-xs text-gray-400 md:block">{{ mod.gameVersions?.join(', ') || t('ws.noGame') }}</span>
-                <span class="hidden w-28 text-right text-xs text-gray-400 tabular-nums sm:block">{{ t('ws.downloads', { n: mod.downloads || 0 }) }}</span>
-              </template>
-              <ChevronRight :size="15" class="shrink-0 text-gray-500" />
-            </button>
-            <button v-if="can('pack.publish')" type="button" class="icon-button" :aria-pressed="pickedIds.has(mod.id)" :aria-label="`${t(pickedIds.has(mod.id) ? 'ws.remove' : 'ws.add')} ${mod.name || mod.id}`" :title="t(pickedIds.has(mod.id) ? 'ws.remove' : 'ws.add')" @click="toggle(mod.id)">
-              <Check v-if="pickedIds.has(mod.id)" :size="18" class="text-brand-400"/><Plus v-else :size="18"/>
-            </button>
-          </div>
+          <template v-else>
+            <WorkshopEntry v-for="mod in sorted" :key="mod.id" :mod="mod" :layout="currentId ? 'compact' : view"
+              :selected="pickedIds.has(mod.id)" :selectable="can('pack.publish')" :active="currentId === mod.id"
+              @open="openDetails(mod)" @toggle="toggle(mod.id)" />
+          </template>
         </div>
       </section>
       <div v-if="currentId" class="min-w-0">
         <router-link to="/workshop" class="mb-2 inline-flex min-h-11 items-center gap-2 text-sm text-gray-400 hover:text-white"><ArrowLeft :size="16"/>{{ t('nav.back') }}</router-link>
-        <WorkshopModView :key="currentId" />
+        <WorkshopModView :key="currentId" :selected="pickedIds.has(currentId)" @toggle="toggle" />
       </div>
     </div>
-    <div v-if="cart.length" class="sticky bottom-3 z-20 flex flex-col gap-3 rounded-xl border border-brand-500/40 bg-gray-900 p-3 sm:flex-row sm:items-center sm:justify-between">
-      <div class="min-w-0">
-        <strong class="text-sm text-gray-800 dark:text-white/90">{{ cart.length ? t('ws.picked', { n: cart.length }) : t('ws.nonePicked') }}</strong>
-        <div class="mt-2 flex max-h-24 flex-wrap gap-1.5 overflow-auto">
-          <span v-for="item in cart" :key="item.modId" class="chip">
-            {{ item.name }}
-            <button type="button" class="p-2 text-gray-400" :aria-label="`${t('ws.remove')} ${item.name}`" @click="toggle(item.modId)"><X :size="14"/></button>
-          </span>
-        </div>
-      </div>
-      <div class="flex flex-wrap gap-2">
-        <button type="button" class="btn-secondary" @click="clearCart">{{ t('ws.clear') }}</button>
-        <button type="button" class="btn-secondary" @click="openDialog('add')">{{ t('ws.addExisting') }}</button>
-        <button type="button" class="btn-primary" @click="openDialog('create')">{{ t('ws.createNew') }}</button>
-      </div>
-    </div>
+    <SelectionDock v-if="cart.length && can('pack.publish')" :items="cart"
+      @remove="toggle" @clear="clearCart" @add="openDialog('add')" @create="openDialog('create')" />
     <UiModal
       :open="dialogOpen"
       :title="dialogMode === 'create' ? t('ws.dlgCreate') : t('ws.dlgAdd')"
@@ -328,22 +364,19 @@ onScopeDispose(() => clearTimeout(timer));
       @close="dialogOpen = false"
     >
       <div v-if="dialogMode === 'create'">
-        <label class="field">{{ t('ws.dlgName') }}</label>
-        <input v-model="packName" class="input mb-3" :placeholder="t('ws.phName')">
-        <label class="field">{{ t('ws.dlgGame') }}</label>
-        <input v-model="packGame" class="input mb-3" placeholder="3.5.0">
+        <label class="field" for="cart-name">{{ t('ws.dlgName') }}</label>
+        <input id="cart-name" v-model="packName" class="input mb-3" :placeholder="t('ws.phName')">
+        <label class="field" for="cart-game">{{ t('ws.dlgGame') }}</label>
+        <input id="cart-game" v-model="packGame" class="input mb-3" placeholder="3.5.0">
       </div>
       <div v-else>
-        <label class="field">{{ t('ws.dlgPack') }}</label>
-        <select v-model="packId" class="input mb-3">
-          <option value="">{{ t('pack.select') }}</option>
-          <option v-for="pack in catalog.packs" :key="pack.id" :value="pack.id">{{ packOptionLabel(pack) }}</option>
-        </select>
+        <label class="field" for="cart-pack">{{ t('ws.dlgPack') }}</label>
+        <UiSelect id="cart-pack" v-model="packId" class="mb-3" :options="packOptions"
+          :label="t('ws.dlgPack')" :placeholder="t('pack.select')" />
       </div>
-      <label class="mb-4 flex items-center gap-2 text-sm text-gray-500">
-        <input v-model="publish" type="checkbox" :disabled="cartHasSlots">
-        <span>{{ cartHasSlots ? t('content.pickHint') : t('ws.dlgPublish') }}</span>
-      </label>
+      <UiChoice v-model="publish" kind="switch" class="mb-4" :disabled="cartHasSlots || submitting">
+        {{ cartHasSlots ? t('content.pickHint') : t('ws.dlgPublish') }}
+      </UiChoice>
       <div class="flex gap-2">
         <button type="button" class="btn-secondary flex-1" @click="dialogOpen = false">{{ t('cancel') }}</button>
         <button type="button" class="btn-primary flex-1" :disabled="submitting" @click="submitDialog">{{ t('confirm') }}</button>
@@ -353,7 +386,41 @@ onScopeDispose(() => clearTimeout(timer));
 </template>
 
 <style scoped>
-.mod-entry { content-visibility: auto; contain-intrinsic-size: auto 72px; }
+.search-bar input { background: var(--surface); }
+.search-bar .btn-secondary { border: 1px solid var(--color-gray-700); }
+.search-bar .btn-secondary[aria-expanded=true] { border-color: var(--color-brand-500); }
+.catalog-toolbar, .sorts, .views { display: flex; align-items: center; }
+.catalog-toolbar { justify-content: space-between; gap: .5rem; margin: 1.125rem 0; border-bottom: 1px solid var(--color-gray-800); }
+.sorts { gap: clamp(.8rem, 3cqw, 2rem); min-width: 0; }
+.sorts button {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  min-height: 3.5rem;
+  margin-bottom: -1px;
+  font-size: .875rem;
+  font-weight: 500;
+  color: var(--color-gray-400);
+  border-bottom: 2px solid transparent;
+}
+.sorts button:hover { color: white; }
+.sorts button[aria-pressed=true] { border-color: var(--color-brand-500); color: var(--color-brand-400); }
+.count { background: rgb(255 255 255 / 7%); border-radius: .4rem; font-size: .75rem; padding: .1rem .45rem; font-variant-numeric: tabular-nums; }
+.views button[aria-pressed=true] { color: var(--color-brand-400); background: rgb(246 181 71 / .1); }
+.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18.75rem), 1fr)); gap: 1rem; }
+@container (max-width: 560px) {
+  .catalog-toolbar { margin: .65rem 0 .85rem; }
+  .sorts { gap: .85rem; }
+  .sorts button { font-size: .8125rem; min-height: 3rem; }
+  .count { display: none; }
+  .views button { width: 2.75rem; }
+  .catalog-grid { gap: .75rem; }
+  .search-bar .btn-secondary, .search-bar .btn-primary { width: 2.75rem; }
+}
+@container (max-width: 370px) {
+  .sorts { gap: .6rem; }
+  .sorts button { font-size: .75rem; }
+}
 @container (max-width: 759px) {
   .workshop-list { display: none; }
 }

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ChevronDown, ChevronRight, Plus } from 'lucide-vue-next';
+import { ChevronDown, ChevronRight, Package, Upload } from 'lucide-vue-next';
 import { computed, defineAsyncComponent, reactive, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, hashAndUploadZip, type UploadProgress } from '../api/client';
 import { useLatestRequest } from '../composables/useLatestRequest';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
+import UiChoice from '../components/UiChoice.vue';
 import UiProgress from '../components/UiProgress.vue';
 import { uploadContentZips, zipFilesFrom } from '../lib/content-upload';
 import { i18n, t } from '../i18n';
@@ -22,6 +23,7 @@ const detailRequest = useLatestRequest();
 const route = useRoute();
 const router = useRouter();
 const query = ref('');
+const listStatus = ref('');
 const creating = ref(false);
 const file = ref<File | null>(null);
 const over = ref(false);
@@ -61,7 +63,7 @@ const currentId = computed(() => (creating.value ? '' : String(route.params.id |
 const filteredMods = computed(() => {
   const needle = query.value.trim().toLowerCase();
   if (!needle) return catalog.mods;
-  return catalog.mods.filter((item) => [item.name, item.id, item.latestVersion].join(' ').toLowerCase().includes(needle));
+  return catalog.mods.filter((item) => [item.name, item.id, item.latestVersion, item.gameVersions].join(' ').toLowerCase().includes(needle));
 });
 const selectedSlots = computed(() => suggestedSlots.value.filter((item) => form.value.slots.includes(item.path) || form.value.slots.includes(item.id)));
 const dependOptions = computed(() => catalog.mods.filter((item) => item.id && item.id !== form.value.id));
@@ -69,10 +71,18 @@ const slots = computed(() => mod.value?.contentSlots || []);
 const versions = computed(() => mod.value?.versions || []);
 
 function modHint(item: ModRow) {
-  const parts = [item.latestVersion || '—', t('mod.slotCount', { n: item.contentSlots?.length || 0 })];
+  const parts = [];
+  if (item.gameVersions?.length) parts.push(t('pack.gameHint', { games: item.gameVersions.join(' / ') }));
+  if (item.versionCount != null) parts.push(t('mod.versionCount', { n: item.versionCount }));
+  if (item.contentSlots) parts.push(t('mod.slotCount', { n: item.contentSlots.length }));
   if (item.installSide === 'server') parts.push(t('mod.sideServer'));
   if (item.installSide === 'client') parts.push(t('mod.sideClient'));
   return parts.join(' · ');
+}
+
+async function refreshList() {
+  listStatus.value = 'nav.loading';
+  listStatus.value = await loadMods({ silent: true }) ? '' : 'nav.loadError';
 }
 
 function itemsFor(slotId: string) {
@@ -275,6 +285,12 @@ function startCreate() {
   if (route.params.id) router.push('/mods');
 }
 
+function cancelCreate() {
+  detailRequest.cancel();
+  resetForm();
+  creating.value = false;
+}
+
 async function saveSlots(next: Slot[], messageKey = 'mod.slotSaved') {
   const id = currentId.value;
   const result = await api(`/api/v1/mods/${encodeURIComponent(id)}/slots`, {
@@ -377,84 +393,98 @@ watch(() => route.params.id, (id) => {
   if (id) void loadDetail(String(id));
   else detailRequest.begin();
 }, { immediate: true });
-void loadMods({ silent: true });
+if (!route.params.id && route.query.create === '1') {
+  startCreate();
+  void router.replace('/mods');
+}
+void refreshList();
 </script>
 
 <template>
   <div :data-lang="i18n.lang">
-    <HierarchyShell :empty="!creating && !currentId" :empty-text="t('mod.emptySelect')">
-      <template #toolbar>
-        <input v-model="query" type="search" class="input" :aria-label="t('mod.search')" :placeholder="t('mod.search')">
-        <button type="button" class="btn-primary shrink-0 px-3" :aria-label="t('mod.new')" :title="t('mod.new')" @click="startCreate">
-          <Plus :size="16" />
-        </button>
-      </template>
+    <HierarchyShell
+      v-model:query="query" list-path="/mods" :selected="currentId" :creating="creating"
+      :search-label="t('mod.search')" :create-label="t('mod.creating')" :empty-text="t('mod.noneMods')"
+      :count="filteredMods.length" :list-status="listStatus"
+      @create="startCreate" @cancel="cancelCreate" @refresh="refreshList"
+    >
       <template #list>
-        <p v-if="!filteredMods.length" class="px-3 py-8 text-center text-sm text-gray-500">{{ t('mod.noneMods') }}</p>
         <HierarchyItem
           v-for="item in filteredMods"
           :key="item.id"
+          :icon="Package"
           :title="item.name || item.id"
+          :identifier="item.id"
           :hint="modHint(item)"
+          :badge="item.latestVersion ? `${t('col.latestVersion')} ${item.latestVersion}` : '—'"
+          :positive="Boolean(item.latestVersion)"
           :active="!creating && currentId === item.id"
           @click="selectMod(item.id)"
         />
       </template>
 
-      <div class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-        <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ creating ? t('mod.creating') : t('mod.levelMod') }}</p>
-        <label class="drop-zone mb-3" :class="{ over }" @dragenter.prevent="over = true" @dragover.prevent="over = true" @dragleave.prevent="over = false" @drop.prevent="over = false; onFile(($event as DragEvent).dataTransfer?.files || null)">
+      <div class="surface space-y-4 p-4">
+        <h2 class="text-base font-semibold">{{ creating ? t('mod.creating') : mod?.name || currentId }}</h2>
+        <label class="drop-zone gap-2 p-3" :class="{ over }" @dragenter.prevent="over = true" @dragover.prevent="over = true" @dragleave.prevent="over = false" @drop.prevent="over = false; onFile(($event as DragEvent).dataTransfer?.files || null)">
           <input type="file" accept=".zip" :disabled="uploading" @change="onFile(($event.target as HTMLInputElement).files)">
+          <Upload :size="18" class="shrink-0 text-brand-400" aria-hidden="true" />
           <span>{{ dropHint }}</span>
         </label>
-        <button type="button" class="btn-primary mb-3 disabled:cursor-not-allowed disabled:opacity-50" :disabled="uploading" @click="upload">{{ t('mod.upload') }}</button>
-        <UiProgress class="mb-3" :active="progress.active && !busy" :value="progress.percent" :label="progress.label" />
-        <pre class="mb-4 max-h-40 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs text-gray-300">{{ uploadResult }}</pre>
+        <button type="button" class="btn-secondary" :disabled="uploading" @click="upload">{{ t('mod.upload') }}</button>
+        <UiProgress :active="progress.active && !busy" :value="progress.percent" :label="progress.label" />
+        <pre class="max-h-40 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs whitespace-pre-wrap text-gray-300">{{ uploadResult }}</pre>
         <div class="grid gap-3 sm:grid-cols-2">
-          <div><label class="field">{{ t('mod.id') }}</label><input v-model="form.id" class="input" placeholder="example-vehicles"></div>
-          <div><label class="field">{{ t('mod.name') }}</label><input v-model="form.name" class="input" placeholder="Example Vehicles"></div>
-          <div><label class="field">{{ t('mod.version') }}</label><input v-model="form.version" class="input" placeholder="1.0.0"></div>
-          <div><label class="field">{{ t('mod.sha') }}</label><input v-model="form.artifactSha" class="input" :placeholder="t('mod.phSha')"></div>
+          <div><label class="field" for="mod-id">{{ t('mod.id') }}</label><input id="mod-id" v-model="form.id" class="input" placeholder="example-vehicles"></div>
+          <div><label class="field" for="mod-name">{{ t('mod.name') }}</label><input id="mod-name" v-model="form.name" class="input" placeholder="Example Vehicles"></div>
+          <div><label class="field" for="mod-version">{{ t('mod.version') }}</label><input id="mod-version" v-model="form.version" class="input" placeholder="1.0.0"></div>
+          <div><label class="field" for="mod-sha">{{ t('mod.sha') }}</label><input id="mod-sha" v-model="form.artifactSha" class="input" :placeholder="t('mod.phSha')"></div>
         </div>
-        <label class="field">{{ t('mod.game') }}</label>
-        <input v-model="form.gameVersions" class="input" :placeholder="t('mod.phGames')">
-        <label class="flex items-start gap-2 text-sm text-gray-500"><input v-model="form.generic" type="checkbox" class="mt-1"><span>{{ t('mod.generic') }}</span></label>
-        <label class="field">{{ t('mod.roots') }}</label>
-        <input v-model="form.installRoots" class="input" :placeholder="t('mod.phRoots')">
-        <label class="flex items-center gap-2 text-sm text-gray-500"><input v-model="form.containsDll" type="checkbox"><span>{{ t('mod.containsDll') }}</span></label>
-        <label class="field">{{ t('mod.installSide') }}</label>
-        <p class="text-theme-xs text-gray-500">{{ t('mod.installSideHint') }}</p>
-        <select v-model="form.installSide" class="input">
-          <option value="both">{{ t('mod.sideBoth') }}</option>
-          <option value="server">{{ t('mod.sideServer') }}</option>
-          <option value="client">{{ t('mod.sideClient') }}</option>
-        </select>
-        <label class="field">{{ t('mod.depends') }}</label>
-        <p class="text-theme-xs text-gray-500">{{ t('mod.dependsHint') }}</p>
-        <div class="max-h-40 space-y-2 overflow-auto rounded-lg border border-gray-200 p-3 dark:border-gray-800">
-          <p v-if="!dependOptions.length" class="text-theme-xs text-gray-500">{{ t('mod.dependsEmpty') }}</p>
-          <label v-for="dep in dependOptions" :key="dep.id" class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
-            <input v-model="form.dependsOn" type="checkbox" :value="dep.id">
-            <span>{{ dep.name || dep.id }} <span class="text-theme-xs text-gray-500">{{ dep.id }}</span></span>
-          </label>
+        <div class="space-y-2">
+          <label class="field" for="mod-games">{{ t('mod.game') }}</label>
+          <input id="mod-games" v-model="form.gameVersions" class="input" :placeholder="t('mod.phGames')">
+          <UiChoice v-model="form.generic">{{ t('mod.generic') }}</UiChoice>
         </div>
-        <template v-if="creating">
-          <label class="field">{{ t('mod.slots') }}</label>
-          <p class="text-theme-xs text-gray-500">{{ t('mod.slotsHint') }}</p>
-          <div class="max-h-40 space-y-2 overflow-auto rounded-lg border border-gray-200 p-3 dark:border-gray-800">
-            <p v-if="!suggestedSlots.length" class="text-theme-xs text-gray-500">{{ t('mod.slotsEmpty') }}</p>
-            <label v-for="slot in suggestedSlots" :key="slot.id || slot.path" class="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
-              <input v-model="form.slots" type="checkbox" :value="slot.path">
-              <span>{{ slot.label || slot.path }} <span class="text-theme-xs text-gray-500">{{ slot.path }}</span></span>
-            </label>
+        <div class="space-y-2">
+          <label class="field" for="mod-roots">{{ t('mod.roots') }}</label>
+          <input id="mod-roots" v-model="form.installRoots" class="input" :placeholder="t('mod.phRoots')">
+          <UiChoice v-model="form.containsDll">{{ t('mod.containsDll') }}</UiChoice>
+        </div>
+        <div>
+          <label class="field" for="mod-side">{{ t('mod.installSide') }}</label>
+          <select id="mod-side" v-model="form.installSide" class="input" aria-describedby="mod-side-hint">
+            <option value="both">{{ t('mod.sideBoth') }}</option>
+            <option value="server">{{ t('mod.sideServer') }}</option>
+            <option value="client">{{ t('mod.sideClient') }}</option>
+          </select>
+          <p id="mod-side-hint" class="mt-2 text-theme-xs text-gray-500">{{ t('mod.installSideHint') }}</p>
+        </div>
+        <fieldset class="space-y-2">
+          <legend class="field">{{ t('mod.depends') }}</legend>
+          <p class="text-theme-xs text-gray-500">{{ t('mod.dependsHint') }}</p>
+          <div class="choice-list">
+            <p v-if="!dependOptions.length" class="p-2 text-theme-xs text-gray-500">{{ t('mod.dependsEmpty') }}</p>
+            <UiChoice v-for="dep in dependOptions" :key="dep.id" v-model="form.dependsOn" :value="dep.id">
+              {{ dep.name || dep.id }} <span class="ml-1 font-mono text-theme-xs text-gray-500">{{ dep.id }}</span>
+            </UiChoice>
           </div>
+        </fieldset>
+        <fieldset v-if="creating" class="space-y-2">
+          <legend class="field">{{ t('mod.slots') }}</legend>
+          <p class="text-theme-xs text-gray-500">{{ t('mod.slotsHint') }}</p>
+          <div class="choice-list">
+            <p v-if="!suggestedSlots.length" class="p-2 text-theme-xs text-gray-500">{{ t('mod.slotsEmpty') }}</p>
+            <UiChoice v-for="slot in suggestedSlots" :key="slot.id || slot.path" v-model="form.slots" :value="slot.path">
+              {{ slot.label || slot.path }} <span v-if="slot.label && slot.label !== slot.path" class="ml-1 font-mono text-theme-xs text-gray-500">{{ slot.path }}</span>
+            </UiChoice>
+          </div>
+          <label class="field" for="mod-extra-slot">{{ t('mod.slotPath') }}</label>
           <div class="flex gap-2">
-            <input v-model="form.extraSlot" class="input" :placeholder="t('mod.slotPath')">
+            <input id="mod-extra-slot" v-model="form.extraSlot" class="input" placeholder="Avatars">
             <button type="button" class="btn-secondary shrink-0" @click="addExtraSlot">{{ t('mod.slotAdd') }}</button>
           </div>
-        </template>
-        <label class="flex items-center gap-2 text-sm text-gray-500"><input v-model="form.r18" type="checkbox"><span>{{ t('r18.declareMod') }}</span></label>
-        <label class="flex items-center gap-2 text-sm text-gray-500"><input v-model="form.license" type="checkbox"><span>{{ t('mod.license') }}</span></label>
+        </fieldset>
+        <UiChoice v-model="form.r18">{{ t('r18.declareMod') }}</UiChoice>
+        <UiChoice v-model="form.license">{{ t('mod.license') }}</UiChoice>
         <p class="text-theme-xs text-gray-500">{{ reviewHint }}</p>
         <div class="mt-3 flex flex-wrap gap-2">
           <button type="button" class="btn-primary" @click="registerMod">{{ t('mod.register') }}</button>
@@ -462,13 +492,13 @@ void loadMods({ silent: true });
         </div>
       </div>
 
-      <div v-if="!creating && mod" class="rounded-2xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-white/[0.03]">
-        <header class="flex items-center justify-between gap-3 px-5 py-4">
+      <div v-if="!creating && mod" class="surface">
+        <header class="flex items-center justify-between gap-3 p-4">
           <div>
             <p class="text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('mod.levelVersions') }}</p>
             <h3 class="text-base font-medium text-gray-800 dark:text-white/90">{{ t('mod.versionCount', { n: versions.length }) }}</h3>
           </div>
-          <button type="button" class="text-gray-400" @click="openVersions = !openVersions">
+          <button type="button" class="icon-button" :aria-label="t('mod.levelVersions')" :aria-expanded="openVersions" @click="openVersions = !openVersions">
             <ChevronDown v-if="openVersions" :size="16" />
             <ChevronRight v-else :size="16" />
           </button>
@@ -476,31 +506,31 @@ void loadMods({ silent: true });
         <ul v-if="openVersions" class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-gray-800 dark:border-gray-800">
           <li v-if="!versions.length" class="px-5 py-8 text-center text-sm text-gray-500">{{ t('ws.noVersion') }}</li>
           <li v-for="ver in versions" :key="ver.version">
-            <button type="button" class="flex w-full items-center justify-between gap-3 px-5 py-3 text-left hover:bg-gray-50 dark:hover:bg-white/5" @click="applyVersion(ver)">
+            <button type="button" class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left hover:bg-white/5" @click="applyVersion(ver)">
               <span>
                 <strong class="text-sm text-gray-800 dark:text-white/90">{{ ver.version }}</strong>
                 <span class="ml-2 text-theme-xs text-gray-400">{{ (ver.gameVersions || []).join(' / ') || '—' }}</span>
               </span>
-              <span v-if="ver.version === mod.latestVersion" class="text-theme-xs text-success-600">{{ t('pack.active') }}</span>
+              <span v-if="ver.version === mod.latestVersion" class="shrink-0 text-theme-xs text-success-500">{{ t('pack.active') }}</span>
             </button>
           </li>
         </ul>
       </div>
 
-      <div v-if="!creating && mod" class="rounded-2xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-white/[0.03]">
-        <header class="px-5 py-4">
+      <div v-if="!creating && mod" class="surface">
+        <header class="p-4">
           <p class="text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('mod.levelSlots') }}</p>
           <h3 class="text-base font-medium text-gray-800 dark:text-white/90">{{ t('mod.slotCount', { n: slots.length }) }}</h3>
         </header>
-        <div class="space-y-4 border-t border-gray-100 px-5 py-4 dark:border-gray-800">
+        <div class="space-y-4 border-t border-gray-800 p-4">
           <div class="grid gap-3 sm:grid-cols-2">
-            <div><label class="field">{{ t('mod.slotPath') }}</label><input v-model="newPath" class="input" placeholder="Avatars"></div>
-            <div><label class="field">{{ t('mod.slotLabel') }}</label><input v-model="newLabel" class="input" placeholder="Avatars"></div>
+            <div><label class="field" for="slot-path">{{ t('mod.slotPath') }}</label><input id="slot-path" v-model="newPath" class="input" placeholder="Avatars"></div>
+            <div><label class="field" for="slot-label">{{ t('mod.slotLabel') }}</label><input id="slot-label" v-model="newLabel" class="input" placeholder="Avatars"></div>
           </div>
           <button type="button" class="btn-secondary" @click="addSlot">{{ t('mod.slotAdd') }}</button>
           <p v-if="!slots.length" class="py-4 text-center text-sm text-gray-500">{{ t('mod.slotsEmpty') }}</p>
           <div v-for="slot in slots" :key="slot.id">
-            <button type="button" class="mb-2 flex items-center gap-1 text-sm font-medium text-gray-700 dark:text-white/80" @click="openSlots[slot.id] = !openSlots[slot.id]">
+            <button type="button" class="mb-2 flex min-h-11 items-center gap-2 text-sm font-medium text-gray-300" :aria-expanded="openSlots[slot.id]" @click="openSlots[slot.id] = !openSlots[slot.id]">
               <ChevronDown v-if="openSlots[slot.id]" :size="14" />
               <ChevronRight v-else :size="14" />
               {{ slot.label || slot.path }}
@@ -508,7 +538,7 @@ void loadMods({ silent: true });
             </button>
             <div v-if="openSlots[slot.id]" class="ml-5 space-y-3">
               <ContentFileList :items="itemsFor(slot.id)" editable @changed="loadDetail(currentId)" />
-              <label class="flex items-center gap-2 text-theme-xs text-gray-500"><input v-model="contentLicense" type="checkbox"><span>{{ t('mod.license') }}</span></label>
+              <UiChoice v-model="contentLicense">{{ t('mod.license') }}</UiChoice>
               <label class="drop-zone !min-h-20">
                 <input type="file" accept=".zip" multiple :disabled="Boolean(busy)" @change="submitContents(($event.target as HTMLInputElement).files, $event.target as HTMLInputElement, slot.id)">
                 <span>{{ t('mod.slotUpload') }}{{ busy === slot.id ? ' …' : '' }}</span>

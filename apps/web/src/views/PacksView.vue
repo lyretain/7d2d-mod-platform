@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ChevronDown, ChevronRight, History, Package, Plus } from 'lucide-vue-next';
+import { Boxes, ChevronDown, ChevronRight, History, Package, Plus } from 'lucide-vue-next';
 import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api/client';
@@ -8,6 +8,8 @@ import { useLatestRequest } from '../composables/useLatestRequest';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
 import UiProgress from '../components/UiProgress.vue';
+import UiChoice from '../components/UiChoice.vue';
+import UiSelect from '../components/UiSelect.vue';
 import { uploadContentZips, zipFilesFrom } from '../lib/content-upload';
 import { i18n, t } from '../i18n';
 import { confirmAction, fail, ok } from '../lib/feedback';
@@ -38,6 +40,7 @@ const detailRequest = useLatestRequest();
 const route = useRoute();
 const router = useRouter();
 const query = ref('');
+const listStatus = ref('');
 const creating = ref(false);
 const packName = ref('');
 const packGame = ref('');
@@ -62,7 +65,7 @@ const currentId = computed(() => (creating.value ? '' : String(route.params.id |
 const filteredPacks = computed(() => {
   const needle = query.value.trim().toLowerCase();
   if (!needle) return catalog.packs;
-  return catalog.packs.filter((item) => [item.name, item.id, item.gameVersion].join(' ').toLowerCase().includes(needle));
+  return catalog.packs.filter((item) => [item.name, item.id, item.gameVersion, item.packVersion].join(' ').toLowerCase().includes(needle));
 });
 const addModOptions = computed(() => {
   const taken = new Set(entries.value.map((entry) => entry.modId));
@@ -103,9 +106,16 @@ function contentCount(entry: EntryState) {
 }
 
 function packHint(item: PackRow) {
-  const parts = [item.gameVersion || '—', t('pack.entryCount', { n: item.entryCount || 0 })];
+  const parts = [];
   if (item.packVersion != null) parts.push(`v${item.packVersion}`);
+  if (item.gameVersion) parts.push(t('pack.gameHint', { games: item.gameVersion }));
+  if (item.entryCount != null) parts.push(t('pack.entryCount', { n: item.entryCount }));
   return parts.join(' · ');
+}
+
+async function refreshList() {
+  listStatus.value = 'nav.loading';
+  listStatus.value = await loadPacks({ silent: true }) ? '' : 'nav.loadError';
 }
 
 function packEntries() {
@@ -231,6 +241,14 @@ function startCreate() {
   void ensureMods();
   showAddMod.value = true;
   if (route.params.id) router.push('/packs');
+}
+
+function cancelCreate() {
+  detailRequest.cancel();
+  clearPack();
+  addModFilter.value = '';
+  releaseReason.value = '';
+  creating.value = false;
 }
 
 function addMod(value: string) {
@@ -384,46 +402,48 @@ watch(() => route.params.id, (id) => {
   if (id) void loadPack(String(id));
   else detailRequest.cancel();
 }, { immediate: true });
-void loadPacks({ silent: true });
+void refreshList();
 </script>
 
 <template>
   <div :data-lang="i18n.lang">
-    <HierarchyShell :empty="!creating && !currentId" :empty-text="t('pack.emptySelect')">
-      <template #toolbar>
-        <input v-model="query" type="search" class="input" :aria-label="t('pack.search')" :placeholder="t('pack.search')">
-        <button v-if="writable" type="button" class="btn-primary shrink-0 px-3" :aria-label="t('pack.new')" :title="t('pack.new')" @click="startCreate">
-          <Plus :size="16" />
-        </button>
-      </template>
+    <HierarchyShell
+      v-model:query="query" list-path="/packs" :selected="currentId" :creating="creating"
+      :search-label="t('pack.search')" :create-label="writable ? t('pack.creating') : undefined" :empty-text="t('pack.nonePacks')"
+      :count="filteredPacks.length" :list-status="listStatus"
+      @create="startCreate" @cancel="cancelCreate" @refresh="refreshList"
+    >
       <template #list>
-        <p v-if="!filteredPacks.length" class="px-3 py-8 text-center text-sm text-gray-500">{{ t('pack.nonePacks') }}</p>
         <HierarchyItem
           v-for="item in filteredPacks"
           :key="item.id"
+          :icon="Boxes"
           :title="item.name || item.id"
+          :identifier="item.id"
           :hint="packHint(item)"
+          :badge="item.packVersion != null ? t('pack.published') : t('pack.unpublished')"
+          :positive="item.packVersion != null"
           :active="!creating && currentId === item.id"
           @click="selectPack(item.id)"
         />
       </template>
-        <div class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-          <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ creating ? t('pack.creating') : t('pack.levelPack') }}</p>
+        <div class="surface p-4">
+          <h2 class="mb-3 text-base font-semibold">{{ creating ? t('pack.creating') : pack?.name || currentId }}</h2>
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
-              <label class="field">{{ t('pack.name') }}</label>
-              <input v-model="packName" class="input" :disabled="!writable" :placeholder="t('pack.phName')">
+              <label class="field" for="pack-name">{{ t('pack.name') }}</label>
+              <input id="pack-name" v-model="packName" class="input" :disabled="!writable" :placeholder="t('pack.phName')">
             </div>
             <div>
-              <label class="field">{{ t('pack.game') }}</label>
-              <input v-model="packGame" class="input" :disabled="!writable" placeholder="3.5.0">
+              <label class="field" for="pack-game">{{ t('pack.game') }}</label>
+              <input id="pack-game" v-model="packGame" class="input" :disabled="!writable" placeholder="3.5.0">
             </div>
           </div>
-          <p v-if="pack?.id" class="mt-2 truncate text-theme-xs text-gray-400">{{ pack.id }}</p>
+          <p v-if="pack?.id" class="mt-2 font-mono text-theme-xs text-gray-400">{{ t('pack.id') }}: {{ pack.id }}</p>
         </div>
 
-        <div class="rounded-2xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-white/[0.03]">
-          <header class="flex items-center justify-between gap-3 px-5 py-4">
+        <div class="surface">
+          <header class="flex flex-wrap items-center justify-between gap-3 p-4">
             <div>
               <p class="text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('pack.levelMods') }}</p>
               <h3 class="text-base font-medium text-gray-800 dark:text-white/90">
@@ -431,10 +451,13 @@ void loadPacks({ silent: true });
                 <span v-if="selectedCount" class="text-theme-xs font-normal text-gray-500"> · {{ t('pack.overlayCount', { n: selectedCount }) }}</span>
               </h3>
             </div>
-            <button v-if="writable" type="button" class="btn-secondary" @click="showAddMod = !showAddMod">{{ t('pack.addMod') }}</button>
+            <button v-if="writable" type="button" class="btn-secondary" :aria-expanded="showAddMod" @click="showAddMod = !showAddMod">
+              <Plus :size="16" aria-hidden="true" />{{ t('pack.addMod') }}
+            </button>
           </header>
-          <div v-if="showAddMod && writable" class="border-t border-gray-100 px-5 py-4 dark:border-gray-800">
-            <input v-model="addModFilter" class="input mb-2" :placeholder="t('pack.pick')">
+          <div v-if="showAddMod && writable" class="border-t border-gray-800 p-4">
+            <label class="field" for="pack-mod-search">{{ t('pack.pick') }}</label>
+            <input id="pack-mod-search" v-model="addModFilter" class="input mb-2" :placeholder="t('mod.search')">
             <p v-if="!addModOptions.length" class="py-4 text-center text-sm text-gray-500">{{ t('pack.none') }}</p>
             <button
               v-for="opt in addModOptions"
@@ -451,7 +474,7 @@ void loadPacks({ silent: true });
           <ul v-else class="divide-y divide-gray-100 border-t border-gray-100 dark:divide-gray-800 dark:border-gray-800">
             <li v-for="entry in entries" :key="entry.modId" class="px-3 py-2 sm:px-5">
               <div class="flex items-start gap-2">
-                <button type="button" class="mt-1 text-gray-400" @click="openMods[entry.modId] = !openMods[entry.modId]">
+                <button type="button" class="mt-1 text-gray-400" :aria-label="entry.name" :aria-expanded="openMods[entry.modId]" @click="openMods[entry.modId] = !openMods[entry.modId]">
                   <ChevronDown v-if="openMods[entry.modId]" :size="16" />
                   <ChevronRight v-else :size="16" />
                 </button>
@@ -461,9 +484,10 @@ void loadPacks({ silent: true });
                     <button type="button" class="truncate text-sm font-medium text-gray-800 dark:text-white/90" @click="openMods[entry.modId] = !openMods[entry.modId]">
                       {{ entry.name }}
                     </button>
-                    <select v-if="writable" v-model="entry.version" class="input !w-auto py-1 text-theme-xs">
-                      <option v-for="ver in versionsOf(entry.modId)" :key="ver.version" :value="ver.version">{{ ver.version }}</option>
-                    </select>
+                    <div v-if="writable" class="min-w-0 max-w-full">
+                      <UiSelect v-model="entry.version" class="w-auto" :label="`${entry.name} · ${t('mod.version')}`"
+                        :options="versionsOf(entry.modId).map(ver => ({ value: ver.version, label: ver.version }))" />
+                    </div>
                     <span v-else class="text-theme-xs text-gray-500">@ {{ entry.version }}</span>
                     <span v-if="entrySide(entry)" class="text-theme-xs text-gray-400">{{ entrySide(entry) }}</span>
                     <span v-if="entry.slots.length" class="text-theme-xs text-gray-400">{{ t('pack.overlayCount', { n: contentCount(entry) }) }}</span>
@@ -490,7 +514,7 @@ void loadPacks({ silent: true });
                       @changed="loadItems(entry, true)"
                     />
                     <template v-if="writable">
-                      <label class="mb-1 flex items-center gap-2 text-theme-xs text-gray-500"><input v-model="license" type="checkbox"><span>{{ t('mod.license') }}</span></label>
+                      <UiChoice v-model="license" class="mb-1">{{ t('mod.license') }}</UiChoice>
                       <label class="drop-zone !min-h-20">
                         <input type="file" accept=".zip" multiple :disabled="Boolean(busy)" @change="submitContents(($event.target as HTMLInputElement).files, $event.target as HTMLInputElement, entry.modId, slot.id)">
                         <span>{{ t('ws.submitContent') }}{{ busy === `${entry.modId}:${slot.id}` ? ' …' : '' }}</span>
@@ -503,8 +527,8 @@ void loadPacks({ silent: true });
           </ul>
         </div>
 
-        <div v-if="!creating" class="rounded-2xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-white/[0.03]">
-          <header class="px-5 py-4">
+        <div v-if="!creating" class="surface">
+          <header class="p-4">
             <p class="text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('pack.levelReleases') }}</p>
             <h3 class="flex items-center gap-2 text-base font-medium text-gray-800 dark:text-white/90">
               <History :size="16" class="text-gray-400" />
@@ -516,15 +540,16 @@ void loadPacks({ silent: true });
             <li v-for="row in releases" :key="row.id">
               <button
                 type="button"
-                class="flex w-full items-center justify-between gap-3 px-5 py-3 text-left"
+                class="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
+                :aria-pressed="selectedRelease === row.id"
                 :class="selectedRelease === row.id ? 'bg-brand-50 dark:bg-brand-500/10' : 'hover:bg-gray-50 dark:hover:bg-white/5'"
                 @click="selectedRelease = row.id"
               >
-                <span>
+                <span class="min-w-0">
                   <strong class="text-sm text-gray-800 dark:text-white/90">v{{ row.packVersion }}</strong>
-                  <span class="ml-2 text-theme-xs text-gray-400">{{ row.id }}</span>
+                  <span class="block font-mono text-theme-xs text-gray-400">{{ row.id }}</span>
                 </span>
-                <span class="text-theme-xs" :class="row.revokedAt ? 'text-error-500' : 'text-success-600'">
+                <span class="shrink-0 text-theme-xs" :class="row.revokedAt ? 'text-error-500' : 'text-success-500'">
                   {{ row.revokedAt ? t('pack.revoked') : (pack?.latestReleaseId === row.id ? t('pack.active') : t('pack.release')) }}
                 </span>
               </button>
@@ -532,9 +557,9 @@ void loadPacks({ silent: true });
           </ul>
         </div>
 
-        <div v-if="writable" class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-          <label class="field">{{ t('pack.reason') }}</label>
-          <input v-model="releaseReason" class="input mb-3" :placeholder="t('pack.phReason')">
+        <div v-if="writable" class="surface p-4">
+          <label class="field" for="pack-reason">{{ t('pack.reason') }}</label>
+          <input id="pack-reason" v-model="releaseReason" class="input mb-3" :placeholder="t('pack.phReason')">
           <UiProgress :active="progress.active" :value="progress.percent" :label="progress.label" />
           <div class="mt-3 flex flex-wrap gap-2">
             <button type="button" class="btn-secondary" @click="save(false)">{{ t('content.saveDraft') }}</button>

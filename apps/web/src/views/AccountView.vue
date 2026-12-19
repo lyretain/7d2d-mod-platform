@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { api, ApiError } from '../api/client';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
+import UiNumberInput from '../components/UiNumberInput.vue';
 import { i18n, t } from '../i18n';
 import { fail, ok, setRaw } from '../lib/feedback';
 import { can, refreshSession, session } from '../stores/session';
@@ -15,8 +16,8 @@ const router = useRouter();
 const activateCode = ref('');
 const bootstrapToken = ref('');
 const inviteRole = ref(can('invite.community') ? 'community' : 'developer');
-const inviteUses = ref(1);
-const inviteHours = ref(168);
+const inviteUses = ref<number | ''>(1);
+const inviteHours = ref<number | ''>(168);
 const inviteResult = ref('');
 const inviting = ref(false);
 
@@ -127,30 +128,30 @@ async function createInvite() {
         <div class="flex flex-wrap gap-2">
           <button type="button" class="btn-secondary" @click="bindGithub">{{ t('account.bindGithub') }}</button>
         </div>
-        <label class="field">{{ t('account.devCode') }}</label>
-        <input v-model="activateCode" class="input" :placeholder="t('account.phActivate')">
+        <label for="activate-code" class="field mt-4">{{ t('account.devCode') }}</label>
+        <input id="activate-code" v-model="activateCode" class="input" :placeholder="t('account.phActivate')">
         <button type="button" class="btn-secondary mt-3" @click="activateDeveloper">{{ t('account.activate') }}</button>
       </div>
 
-      <div v-if="section === 'invite'" class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
+      <form v-if="section === 'invite'" class="surface p-5" @submit.prevent="createInvite">
         <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('account.navInvite') }}</p>
         <p class="mb-3 text-sm text-gray-500">{{ t('account.inviteHint') }}</p>
-        <label class="field">{{ t('account.bootstrap') }}</label>
-        <input v-model="bootstrapToken" class="input" type="password" :placeholder="t('account.phBootstrap')">
-        <div class="grid gap-3 sm:grid-cols-3">
+        <label class="field" for="invite-bootstrap">{{ t('account.bootstrap') }}</label>
+        <input id="invite-bootstrap" v-model="bootstrapToken" class="input" type="password" :placeholder="t('account.phBootstrap')">
+        <div class="mt-4 grid grid-cols-[repeat(auto-fit,minmax(min(100%,156px),1fr))] gap-3">
           <div>
-            <label class="field">{{ t('account.role') }}</label>
-            <select v-model="inviteRole" class="input">
+            <label class="field" for="invite-role">{{ t('account.role') }}</label>
+            <select id="invite-role" v-model="inviteRole" class="input" :disabled="inviting">
               <option v-if="can('invite.community')" value="community">{{ t('account.roleCommunity') }}</option>
               <option v-if="can('invite.developer')" value="developer">{{ t('account.roleDeveloper') }}</option>
             </select>
           </div>
-          <div><label class="field">{{ t('account.uses') }}</label><input v-model.number="inviteUses" class="input" type="number" min="1" max="100"></div>
-          <div><label class="field">{{ t('account.hours') }}</label><input v-model.number="inviteHours" class="input" type="number" min="1" max="8760"></div>
+          <UiNumberInput id="invite-uses" v-model="inviteUses" :label="t('account.uses')" :min="1" :max="100" :disabled="inviting" />
+          <UiNumberInput id="invite-hours" v-model="inviteHours" :label="t('account.hours')" :min="1" :max="8760" :disabled="inviting" />
         </div>
-        <button type="button" class="btn-primary mt-3" :disabled="inviting" @click="createInvite">{{ t('account.createInvite') }}</button>
+        <button type="submit" class="btn-primary mt-4" :disabled="inviting">{{ t('account.createInvite') }}</button>
         <pre class="mt-4 max-h-56 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs text-gray-300">{{ inviteResult || t('account.inviteOnce') }}</pre>
-      </div>
+      </form>
     </HierarchyShell>
   </div>
 </template>

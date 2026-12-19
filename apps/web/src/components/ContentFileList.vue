@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, useId, watch } from 'vue';
 import { api } from '../api/client';
 import { i18n, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
@@ -8,8 +8,10 @@ import { askConfirm } from '../stores/confirm';
 import type { ContentItem } from '../stores/catalog';
 import R18Badge from './R18Badge.vue';
 import UiModal from './UiModal.vue';
+import UiChoice from './UiChoice.vue';
 
 const PAGE_SIZES = [10, 20, 50];
+const fieldId = useId();
 
 const props = withDefaults(defineProps<{
   items: ContentItem[];
@@ -111,23 +113,19 @@ function displayMeta(item: ContentItem) {
     <div
       v-for="item in pageItems"
       :key="item.id"
-      class="mb-2 flex items-start gap-3 rounded-lg border border-gray-200 p-3 dark:border-gray-800"
+      class="mb-2 flex flex-wrap items-start gap-2 rounded-lg border border-gray-800 p-3 has-checked:border-brand-500/60 has-checked:bg-brand-500/5"
     >
-      <input
-        v-if="selectable"
-        type="checkbox"
-        class="mt-5"
-        :checked="selectedIds.includes(item.id)"
-        :disabled="Boolean(busy)"
-        @change="emit('toggle', item.id)"
-      >
+      <label v-if="selectable" class="mt-2 grid size-11 shrink-0 place-items-center">
+        <input type="checkbox" :aria-label="displayName(item)" :checked="selectedIds.includes(item.id)"
+          :disabled="Boolean(busy)" @change="emit('toggle', item.id)">
+      </label>
       <div
         class="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg border border-dashed border-gray-200 bg-gray-50 text-center text-[10px] leading-tight text-gray-400 dark:border-gray-700 dark:bg-white/3"
         :title="item.previewPath ? t('content.previewPath', { path: item.previewPath }) : t('content.previewLater')"
       >
         {{ item.previewPath ? t('content.hasPreview') : t('content.noPreview') }}
       </div>
-      <div class="min-w-0 flex-1">
+      <div class="min-w-0 flex-[1_1_7rem] wrap-anywhere">
         <strong class="block text-sm text-gray-800 dark:text-white/90">
           {{ displayName(item) }}
           <R18Badge v-if="item.r18" class="ml-1 align-middle" />
@@ -137,7 +135,7 @@ function displayMeta(item: ContentItem) {
           {{ t('content.hasReadme') }} · {{ item.readmePath.split('/').pop() }}
         </p>
       </div>
-      <div v-if="editable" class="flex shrink-0 flex-col gap-2 sm:flex-row">
+      <div v-if="editable" class="ml-auto flex max-w-full flex-wrap gap-2">
         <button type="button" class="btn-secondary" :disabled="Boolean(busy) || item.redacted" @click="openEdit(item)">{{ t('content.edit') }}</button>
         <button type="button" class="btn-secondary" :disabled="Boolean(busy)" @click="removeItem(item)">{{ t('content.delete') }}</button>
       </div>
@@ -157,11 +155,11 @@ function displayMeta(item: ContentItem) {
       </div>
     </div>
     <UiModal :open="Boolean(editing)" :title="t('content.edit')" :hint="t('content.editHint')" @close="editing = null">
-      <label class="field">{{ t('content.name') }}</label>
-      <input v-model="draft.name" class="input" :placeholder="t('ws.phModelName')">
-      <label class="field">{{ t('content.desc') }}</label>
-      <textarea v-model="draft.description" class="input min-h-20" :placeholder="t('ws.phModelDesc')"></textarea>
-      <label class="mb-3 mt-3 flex items-center gap-2 text-sm text-gray-500"><input v-model="draft.r18" type="checkbox"><span>{{ t('r18.declare') }}</span></label>
+      <label :for="`${fieldId}-name`" class="field">{{ t('content.name') }}</label>
+      <input :id="`${fieldId}-name`" v-model="draft.name" class="input" :placeholder="t('ws.phModelName')">
+      <label :for="`${fieldId}-desc`" class="field mt-3">{{ t('content.desc') }}</label>
+      <textarea :id="`${fieldId}-desc`" v-model="draft.description" class="input min-h-20" :placeholder="t('ws.phModelDesc')"></textarea>
+      <UiChoice v-model="draft.r18" class="my-3">{{ t('r18.declare') }}</UiChoice>
       <p v-if="editing?.previewPath" class="mb-2 text-theme-xs text-gray-400">{{ t('content.previewPath', { path: editing.previewPath }) }} · {{ t('content.previewLater') }}</p>
       <p v-else class="mb-2 text-theme-xs text-gray-400">{{ t('content.previewLater') }}</p>
       <p v-if="editing?.readmePath" class="mb-3 text-theme-xs text-gray-400">{{ t('content.readmePath', { path: editing.readmePath }) }} · {{ t('content.readmeLater') }}</p>

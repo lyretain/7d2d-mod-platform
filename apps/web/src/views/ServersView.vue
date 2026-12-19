@@ -1,45 +1,60 @@
 <script setup lang="ts">
-import { Plus } from 'lucide-vue-next';
+import { Copy, Download, KeyRound, RefreshCw, Save, Server, Trash2, TriangleAlert } from 'lucide-vue-next';
 import { computed, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, request } from '../api/client';
 import { askConfirm } from '../stores/confirm';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
+import UiSelect from '../components/UiSelect.vue';
 import { useLatestRequest } from '../composables/useLatestRequest';
-import { i18n, t } from '../i18n';
+import { i18n, localeTag, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
-import { catalog, loadPacks, packOptionLabel } from '../stores/catalog';
+import { catalog, loadPacks, packOptions } from '../stores/catalog';
 import { can, session } from '../stores/session';
+
+type ServerRow = {
+  id: string;
+  name?: string;
+  packId?: string;
+  ownerId?: string | null;
+  publicAddress?: string | null;
+  publicAddresses?: string[];
+  online: boolean;
+  lastSeenAt?: string | null;
+};
 
 const route = useRoute();
 const router = useRouter();
 const query = ref('');
+const listStatus = ref('');
 const creating = ref(false);
 const name = ref('');
 const serverId = ref('');
 const packId = ref('');
 const addresses = ref('');
-const configText = ref(t('srv.tokenIdle'));
 const configJson = ref('');
 const configServerId = ref('');
 const bundling = ref(false);
-const servers = shallowRef<Record<string, unknown>[]>([]);
+const servers = shallowRef<ServerRow[]>([]);
 const serverRequest = useLatestRequest();
 const selection = useLatestRequest();
 
 const currentId = computed(() => (creating.value ? '' : String(route.params.id || '')));
-const current = computed(() => servers.value.find((item) => String(item.id) === currentId.value) || null);
+const current = computed(() => servers.value.find((item) => item.id === currentId.value) || null);
+const canManage = computed(() => {
+  const row = current.value;
+  if (!row || row.id !== serverId.value) return false;
+  return can('server.manage') || Boolean(session.user?.id && row.ownerId === session.user.id);
+});
 const filteredServers = computed(() => {
   const needle = query.value.trim().toLowerCase();
   if (!needle) return servers.value;
-  return servers.value.filter((item) => [item.id, item.name, item.packId, item.publicAddress].join(' ').toLowerCase().includes(needle));
+  return servers.value.filter((item) => [item.id, item.name, item.packId, item.publicAddress, item.publicAddresses].join(' ').toLowerCase().includes(needle));
 });
 
-function serverHint(row: Record<string, unknown>) {
-  const pack = String(row.packId || '—');
-  const status = row.online ? t('srv.online') : t('srv.offline');
-  return `${pack} · ${status}`;
+function serverHint(row: ServerRow) {
+  return [row.publicAddress, row.packId && `${t('srv.pack')} ${row.packId}`].filter(Boolean).join(' · ');
 }
 
 function pluginConfig(created: any) {
@@ -58,9 +73,7 @@ function pluginConfig(created: any) {
 }
 
 function showConfig(created: any) {
-  const json = JSON.stringify(pluginConfig(created), null, 2);
-  configJson.value = json;
-  configText.value = t('srv.configPrefix') + json;
+  configJson.value = JSON.stringify(pluginConfig(created), null, 2);
   configServerId.value = String(created?.serverId || created?.config?.ServerId || serverId.value || '');
 }
 
@@ -71,32 +84,32 @@ function resetForm() {
   addresses.value = '';
   configJson.value = '';
   configServerId.value = '';
-  configText.value = t('srv.tokenIdle');
 }
 
-function fillForm(row: Record<string, unknown>) {
-  serverId.value = String(row.id || '');
-  name.value = String(row.name || '');
-  packId.value = String(row.packId || '');
+function fillForm(row: ServerRow) {
+  serverId.value = row.id;
+  name.value = row.name || '';
+  packId.value = row.packId || '';
   const list = Array.isArray(row.publicAddresses) && row.publicAddresses.length
     ? row.publicAddresses
     : (row.publicAddress ? [row.publicAddress] : []);
   addresses.value = list.join('\n');
-  if (configServerId.value !== String(row.id || '')) {
-    configJson.value = '';
-    configText.value = t('srv.tokenIdle');
-  }
+  if (configServerId.value !== row.id) configJson.value = '';
 }
 
 async function loadServers(opts?: { silent?: boolean }) {
   const signal = serverRequest.begin();
+  listStatus.value = 'nav.loading';
   try {
-    const data = await api<{ servers: Record<string, unknown>[] }>('/api/v1/servers', { signal });
+    const data = await api<{ servers: ServerRow[] }>('/api/v1/servers', { signal });
     if (signal.aborted) return;
+    listStatus.value = '';
     servers.value = data.servers || [];
     if (!opts?.silent) ok(data, t('srv.loaded'));
   } catch (error) {
-    if (!signal.aborted) fail(error);
+    if (signal.aborted) return;
+    listStatus.value = 'nav.loadError';
+    fail(error);
   }
 }
 
@@ -104,7 +117,7 @@ async function selectServer(id: string) {
   creating.value = false;
   if (route.params.id !== id) await router.push(`/servers/${encodeURIComponent(id)}`);
   else {
-    const row = servers.value.find((item) => String(item.id) === id);
+    const row = servers.value.find((item) => item.id === id);
     if (row) fillForm(row);
   }
 }
@@ -114,6 +127,12 @@ function startCreate() {
   creating.value = true;
   resetForm();
   if (route.params.id) router.push('/servers');
+}
+
+function cancelCreate() {
+  selection.cancel();
+  resetForm();
+  creating.value = false;
 }
 
 async function createServer() {
@@ -136,6 +155,7 @@ async function createServer() {
 }
 
 async function updateServer() {
+  if (!canManage.value) return;
   try {
     const result = await api(`/api/v1/servers/${encodeURIComponent(serverId.value)}`, {
       method: 'PATCH',
@@ -146,12 +166,6 @@ async function updateServer() {
   } catch (error) {
     fail(error);
   }
-}
-
-function canManageSelected() {
-  const row = current.value;
-  if (!row || !serverId.value) return false;
-  return can('server.manage') || row.ownerId === session.user?.id;
 }
 
 async function resetServerToken() {
@@ -260,53 +274,92 @@ void loadServers({ silent: true });
 
 <template>
   <div :data-lang="i18n.lang">
-    <HierarchyShell :empty="!creating && !currentId" :empty-text="t('srv.emptySelect')">
-      <template #toolbar>
-        <input v-model="query" class="input" :aria-label="t('srv.search')" :placeholder="t('srv.search')">
-        <button type="button" class="btn-primary shrink-0 px-3" :aria-label="t('srv.new')" :title="t('srv.new')" @click="startCreate">
-          <Plus :size="16" />
-        </button>
-      </template>
+    <HierarchyShell
+      v-model:query="query" list-path="/servers" :selected="currentId" :creating="creating"
+      :search-label="t('srv.search')" :create-label="can('server.create') ? t('srv.creating') : undefined" :empty-text="t('srv.noneServers')"
+      :count="filteredServers.length" :list-status="listStatus"
+      @create="startCreate" @cancel="cancelCreate" @refresh="loadServers()"
+    >
       <template #list>
-        <p v-if="!filteredServers.length" class="px-3 py-8 text-center text-sm text-gray-500">{{ t('srv.noneServers') }}</p>
         <HierarchyItem
           v-for="item in filteredServers"
-          :key="String(item.id)"
-          :title="String(item.name || item.id)"
+          :key="item.id"
+          :icon="Server"
+          :title="item.name || item.id"
+          :identifier="item.id"
           :hint="serverHint(item)"
-          :active="!creating && currentId === String(item.id)"
-          @click="selectServer(String(item.id))"
+          :badge="item.online ? t('srv.online') : t('srv.offline')"
+          :positive="item.online"
+          :active="currentId === item.id"
+          @click="selectServer(item.id)"
         />
       </template>
+      <template #actions>
+        <button v-if="!creating" type="button" class="btn-secondary" :disabled="listStatus === 'nav.loading'" @click="loadServers()">
+          <RefreshCw :size="16" aria-hidden="true" />{{ t('srv.refresh') }}
+        </button>
+      </template>
 
-      <div class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-        <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ creating ? t('srv.creating') : t('srv.levelServer') }}</p>
-        <label class="field">{{ t('srv.name') }}</label>
-        <input v-model="name" class="input" :placeholder="t('srv.phName')">
+      <p v-if="!creating && !current" class="surface p-4 text-sm text-gray-400" role="status">{{ t(listStatus || 'nav.loadError') }}</p>
+      <form v-else class="surface space-y-4 p-4" @submit.prevent="creating ? createServer() : updateServer()">
+        <header>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="min-w-0 text-base font-semibold">{{ creating ? t('srv.creating') : name || currentId }}</h2>
+            <span v-if="current" class="rounded-full px-2 py-1 text-theme-xs font-medium" :class="current.online ? 'bg-success-500/10 text-success-500' : 'bg-white/5 text-gray-300'">
+              {{ current.online ? t('srv.online') : t('srv.offline') }}
+            </span>
+          </div>
+          <p v-if="creating" class="mt-2 text-sm text-gray-400">{{ t('srv.hint') }}</p>
+          <p v-else-if="current?.lastSeenAt" class="mt-2 text-theme-xs text-gray-400">
+            {{ t('col.lastSeenAt') }}: <time :datetime="current.lastSeenAt">{{ new Date(current.lastSeenAt).toLocaleString(localeTag()) }}</time>
+          </p>
+        </header>
         <div class="grid gap-3 sm:grid-cols-2">
-          <div><label class="field">{{ t('srv.id') }}</label><input v-model="serverId" class="input" :disabled="!creating" :placeholder="t('srv.phId')"></div>
+          <div v-if="creating">
+            <label class="field" for="server-name">{{ t('srv.name') }}</label>
+            <input id="server-name" v-model="name" class="input" required :placeholder="t('srv.phName')">
+          </div>
+          <div v-else>
+            <label class="field" for="server-id">{{ t('srv.id') }}</label>
+            <input id="server-id" :value="serverId" class="input font-mono" readonly>
+          </div>
           <div>
-            <label class="field">{{ t('srv.pack') }}</label>
-            <select v-model="packId" class="input">
-              <option value="">{{ t('pack.selectPublished') }}</option>
-              <option v-for="pack in catalog.packs" :key="pack.id" :value="pack.id">{{ packOptionLabel(pack) }}</option>
-            </select>
+            <label class="field" for="server-pack">{{ t('srv.pack') }}</label>
+            <UiSelect id="server-pack" v-model="packId" required :disabled="!creating && !canManage"
+              :label="t('srv.pack')" :placeholder="t('pack.selectPublished')" :options="packOptions" />
           </div>
         </div>
-        <label class="field">{{ t('srv.addresses') }}</label>
-        <textarea v-model="addresses" class="input min-h-24" :placeholder="t('srv.phAddr')"></textarea>
-        <p class="text-theme-xs text-gray-500">{{ t('srv.addrHint') }}</p>
-        <div class="mt-3 flex flex-wrap gap-2">
-          <button v-if="creating" type="button" class="btn-primary" @click="createServer">{{ t('srv.create') }}</button>
-          <button v-else type="button" class="btn-secondary" @click="updateServer">{{ t('srv.update') }}</button>
-          <button v-if="!creating" type="button" class="btn-secondary" :disabled="!canManageSelected()" @click="resetServerToken">{{ t('srv.resetToken') }}</button>
-          <button v-if="!creating" type="button" class="btn-danger" :disabled="!canManageSelected()" @click="deleteServer">{{ t('srv.delete') }}</button>
-          <button type="button" class="btn-secondary" @click="loadServers()">{{ t('srv.refresh') }}</button>
-          <button type="button" class="btn-secondary" @click="copyConfig">{{ t('srv.copy') }}</button>
-          <button v-if="!creating" type="button" class="btn-primary" :disabled="!canManageSelected() || bundling" @click="downloadBundle">{{ bundling ? t('srv.bundling') : t('srv.bundle') }}</button>
+        <div>
+          <label class="field" for="server-addresses">{{ t('srv.addresses') }}</label>
+          <textarea id="server-addresses" v-model="addresses" class="input min-h-28" aria-describedby="server-address-hint" :readonly="!creating && !canManage" :placeholder="t('srv.phAddr')"></textarea>
+          <p id="server-address-hint" class="mt-2 text-theme-xs text-gray-400">{{ t('srv.addrHint') }}</p>
         </div>
-        <p class="mt-2 text-theme-xs text-gray-500">{{ t('srv.bundleHint') }}</p>
-        <pre class="mt-4 max-h-56 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs text-gray-300">{{ configText }}</pre>
+        <button v-if="creating || canManage" type="submit" class="btn-primary">
+          <Save :size="16" aria-hidden="true" />{{ creating ? t('srv.create') : t('srv.update') }}
+        </button>
+      </form>
+
+      <div v-if="canManage" class="surface space-y-3 p-4">
+        <h3 class="font-semibold">server.config.json</h3>
+        <p class="text-sm text-gray-400">{{ configJson ? t('srv.configPrefix') : t('srv.tokenIdle') }}</p>
+        <pre v-if="configJson" class="max-h-64 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs whitespace-pre-wrap text-gray-300">{{ configJson }}</pre>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn-secondary" :disabled="bundling" @click="downloadBundle">
+            <Download :size="16" aria-hidden="true" />{{ bundling ? t('srv.bundling') : t('srv.bundle') }}
+          </button>
+          <button v-if="configJson" type="button" class="btn-secondary" @click="copyConfig">
+            <Copy :size="16" aria-hidden="true" />{{ t('srv.copy') }}
+          </button>
+        </div>
+        <p class="text-theme-xs text-gray-400">{{ t('srv.bundleHint') }}</p>
+      </div>
+
+      <div v-if="canManage" class="space-y-3 rounded-xl border border-error-500/30 bg-error-500/5 p-4">
+        <h3 class="flex items-center gap-2 font-semibold text-error-500"><TriangleAlert :size="16" aria-hidden="true" />{{ t('srv.danger') }}</h3>
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn-secondary" @click="resetServerToken"><KeyRound :size="16" aria-hidden="true" />{{ t('srv.resetToken') }}</button>
+          <button type="button" class="btn-danger" @click="deleteServer"><Trash2 :size="16" aria-hidden="true" />{{ t('srv.delete') }}</button>
+        </div>
       </div>
     </HierarchyShell>
   </div>

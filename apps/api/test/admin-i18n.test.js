@@ -89,5 +89,11 @@ test('serves spa or embedded admin at / and always keeps /legacy', async (t) => 
   assert.match(await home.text(), /id="(gate|app)"/);
   const legacy = await fetch(`${base}/legacy`);
   assert.equal(legacy.status, 200);
-  assert.match(await legacy.text(), /id="gate"/);
+  const html = await legacy.text();
+  assert.match(html, /id="gate"/);
+  assert.match(html, /href="\/form-controls.css"/);
+  const styles = await fetch(`${base}/form-controls.css`);
+  assert.equal(styles.status, 200);
+  assert.match(styles.headers.get('content-type'), /^text\/css/);
+  assert.match(await styles.text(), /--choice-size:/);
 });

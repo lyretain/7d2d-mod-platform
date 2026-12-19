@@ -1,0 +1,287 @@
+/* Shared by the Vue build and the standalone /legacy console. Keep native
+   elements so labels, keyboard controls and form validation still work. */
+:root {
+  --control-bg: var(--color-gray-950, #0c1014);
+  --control-panel: var(--surface, #191f24);
+  --control-border: #59656f;
+  --control-muted: var(--color-gray-400, #b5bec6);
+  --control-text: var(--color-gray-100, #f2f4f7);
+  --control-accent: var(--color-brand-500, #f6b547);
+  --control-ring: var(--color-brand-400, #ffd274);
+  --control-error: var(--color-error-500, #ff827b);
+  --control-radius: 8px;
+  --control-height: 44px;
+  --choice-size: 18px;
+  --control-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23b5bec6' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+:is(input, select, textarea, button) {
+  color-scheme: dark;
+  accent-color: var(--control-accent);
+  min-width: 0;
+  max-width: 100%;
+  touch-action: manipulation;
+}
+:is(input, select, textarea, button):disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+:is(input, select, textarea, button):focus-visible {
+  outline: 2px solid var(--control-ring);
+  outline-offset: 2px;
+}
+input:not([type="checkbox"], [type="radio"], [type="file"], [type="hidden"], [type="range"], [type="color"], [type="button"], [type="submit"]),
+select, textarea, .picker-btn {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--control-height);
+  background-color: var(--control-bg);
+  color: var(--control-text);
+  border: 1px solid var(--control-border);
+  border-radius: var(--control-radius);
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.45;
+  transition: border-color .15s, background-color .15s, box-shadow .15s;
+}
+:is(input, textarea)::placeholder { color: var(--color-gray-500, #98a5ae); opacity: 1; }
+textarea { resize: vertical; }
+:is(input, textarea)[readonly] { color: var(--control-muted); background-color: var(--control-panel); }
+:is(input, select, textarea, .picker-btn):enabled:not([readonly]):hover {
+  border-color: var(--control-muted);
+}
+:is(input, select, textarea, .picker-btn):enabled:focus {
+  border-color: var(--control-accent);
+  box-shadow: 0 0 0 3px rgb(246 181 71 / .13);
+}
+:is(input, select, textarea):focus-visible { outline-offset: -1px; }
+:is(input, select, textarea):is([aria-invalid="true"], :user-invalid) {
+  border-color: var(--control-error);
+  outline-color: var(--control-error);
+  box-shadow: 0 0 0 3px rgb(255 130 123 / .1);
+}
+
+/* A non-shrinking box inside the label, even with long translated text. */
+label:has(> :is(input[type="checkbox"], input[type="radio"])) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  overflow-wrap: anywhere;
+  color: var(--control-muted);
+  cursor: pointer;
+}
+label:has(> input:disabled) { cursor: not-allowed; }
+label:has(> input:disabled) > span { opacity: .65; }
+label:has(> :is(input[type="checkbox"], input[type="radio"]):enabled):hover { color: var(--control-text); }
+input:is([type="checkbox"], [type="radio"]) {
+  appearance: none;
+  box-sizing: border-box;
+  display: inline-grid;
+  place-content: center;
+  flex: none;
+  width: var(--choice-size);
+  min-width: var(--choice-size);
+  height: var(--choice-size);
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
+  border: 1px solid #77848f;
+  border-radius: 5px;
+  background: var(--control-bg);
+  color: var(--control-bg);
+  cursor: pointer;
+  transition: border-color .15s, background-color .15s;
+}
+input:is([type="checkbox"], [type="radio"]):focus-visible { outline-offset: 3px; }
+input:is([type="checkbox"], [type="radio"]):disabled { cursor: not-allowed; }
+label:hover > input:is([type="checkbox"], [type="radio"]):enabled,
+input:is([type="checkbox"], [type="radio"]):enabled:hover { border-color: var(--control-accent); }
+input:is([type="checkbox"], [type="radio"]):checked,
+input[type="checkbox"]:indeterminate {
+  background-color: var(--control-accent);
+  border-color: var(--control-accent);
+}
+input[type="checkbox"]:checked::before {
+  content: "";
+  box-sizing: border-box;
+  width: 6px;
+  height: 10px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+input[type="checkbox"]:indeterminate::before {
+  content: "";
+  width: 10px;
+  height: 2px;
+  border: 0;
+  background: currentColor;
+  transform: none;
+}
+input[type="radio"] { border-radius: 50%; }
+input[type="radio"]:checked::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  background: currentColor;
+  border-radius: 50%;
+}
+input[type="checkbox"][role="switch"] {
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border-radius: 99px;
+  justify-content: start;
+}
+input[type="checkbox"][role="switch"]::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: none;
+  background: var(--control-muted);
+  transition: transform .15s;
+}
+input[type="checkbox"][role="switch"]:checked::before {
+  background: var(--control-bg);
+  transform: translateX(16px);
+}
+
+select:not([multiple], [size]) {
+  appearance: none;
+  padding-inline-end: 40px;
+  background-image: var(--control-chevron);
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+select:enabled, option:enabled { cursor: pointer; }
+option { background: var(--control-panel); color: var(--control-text); }
+option[hidden] { display: none; }
+option:disabled { color: var(--control-muted); }
+/* The browser owns the top layer, positioning, type-ahead and arrow keys.
+   Engines without customizable pickers retain their native popup. */
+@supports (appearance: base-select) and selector(select::picker(select)) {
+  select:not([multiple], [size]), select:not([multiple], [size])::picker(select) {
+    appearance: base-select;
+  }
+  select:not([multiple], [size]) {
+    align-items: center;
+    padding-inline-end: 12px;
+    background-image: none;
+    gap: 10px;
+  }
+  select::picker-icon {
+    content: "";
+    flex: none;
+    width: 18px;
+    height: 18px;
+    background: var(--control-chevron) center no-repeat;
+    transition: transform .15s;
+  }
+  select:open::picker-icon { transform: rotate(180deg); }
+  select:open { border-color: var(--control-accent); }
+  select::picker(select) {
+    margin-block: 5px;
+    padding: 5px;
+    background: var(--control-panel);
+    border: 1px solid var(--control-border);
+    border-radius: 10px;
+    color: var(--control-text);
+    max-height: min(19rem, 48dvh);
+    max-width: calc(100vw - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-shadow: 0 12px 30px rgb(0 0 0 / .32);
+  }
+  select:not([multiple], [size]) option {
+    min-height: 38px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    align-items: center;
+    gap: 10px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  option::checkmark { order: 1; margin-inline-start: auto; color: var(--control-accent); }
+  option:enabled:is(:hover, :focus-visible) { background: var(--surface-hover, #293137); }
+  option:checked { background: var(--selected-surface, #29241d); color: var(--control-ring); }
+  option:focus-visible { outline: 1px solid var(--control-ring); outline-offset: -1px; }
+}
+:is(select, textarea, .picker-menu, .depends-box, .choice-list) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--control-border) transparent;
+}
+select::picker(select) { scrollbar-width: thin; scrollbar-color: var(--control-border) transparent; }
+
+.number-stepper {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  min-width: 0;
+  border: 1px solid var(--control-border);
+  border-radius: var(--control-radius);
+  background: var(--control-bg);
+}
+.number-stepper:focus-within { border-color: var(--control-accent); }
+.number-stepper input[type="number"] {
+  appearance: textfield;
+  margin: 0;
+  padding: 0 2px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  border: none;
+  border-radius: 0;
+}
+.number-stepper:has(input:user-invalid) { border-color: var(--control-error); }
+.number-stepper input::-webkit-inner-spin-button,
+.number-stepper input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.number-stepper button {
+  display: grid;
+  place-items: center;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--control-muted);
+  font: 20px/1 system-ui, sans-serif;
+}
+.number-stepper button:enabled:hover { background: rgb(246 181 71 / .1); color: var(--control-ring); }
+
+:is(.drop, .drop-zone) input[type="file"] { width: 100%; height: 100%; margin: 0; }
+:is(.drop, .drop-zone):has(input:disabled) { opacity: .55; cursor: not-allowed; }
+:is(.drop, .drop-zone):has(input:disabled) input { opacity: 0; cursor: not-allowed; }
+:is(.drop, .drop-zone):has(input:enabled):is(:hover, :focus-within) {
+  border-color: var(--control-accent);
+  background: rgb(246 181 71 / .06);
+  color: var(--control-ring);
+}
+input[type="file"]::file-selector-button {
+  background: var(--control-panel);
+  color: var(--control-ring);
+  border: 1px solid var(--control-border);
+  padding: 9px 12px;
+  margin-right: 10px;
+  border-radius: var(--control-radius);
+  cursor: pointer;
+}
+@media (max-width: 640px), (pointer: coarse) {
+  label:has(> :is(input[type="checkbox"], input[type="radio"])), select:not([multiple], [size]) option { min-height: 44px; }
+  input:not([type="checkbox"], [type="radio"]), select, textarea { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(input, select, textarea), input::before { transition: none !important; }
+  select::picker-icon { transition: none; }
+}
+@media (forced-colors: active) {
+  input:is([type="checkbox"], [type="radio"]), select:not([multiple], [size]) {
+    appearance: auto;
+    background-image: none;
+  }
+  input[type="checkbox"][role="switch"] { width: var(--choice-size); height: var(--choice-size); }
+  input:is([type="checkbox"], [type="radio"])::before { display: none; }
+  select::picker(select) { appearance: auto; }
+}

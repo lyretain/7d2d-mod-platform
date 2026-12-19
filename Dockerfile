@@ -3,7 +3,7 @@ WORKDIR /build/apps/web
 COPY apps/web/package.json apps/web/package-lock.json ./
 RUN npm ci
 COPY apps/web/ ./
-COPY apps/api/src/admin-i18n.js /build/apps/api/src/admin-i18n.js
+COPY apps/api/src/admin-i18n.js apps/api/src/form-controls.css /build/apps/api/src/
 RUN npm run build
 
 FROM node:24-alpine

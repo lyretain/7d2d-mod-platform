@@ -1,4 +1,4 @@
-import { shallowReactive, watch } from 'vue';
+import { computed, shallowReactive, watch } from 'vue';
 import { api } from '../api/client';
 import { t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
@@ -68,9 +68,10 @@ export const catalog = shallowReactive({
   packs: [] as PackRow[]
 });
 
-export function packOptionLabel(pack: PackRow) {
-  return `${pack.name || pack.id}${pack.packVersion != null ? ` · v${pack.packVersion}` : ''}`;
-}
+export const packOptions = computed(() => catalog.packs.map(pack => ({
+  value: pack.id,
+  label: `${pack.name || pack.id}${pack.packVersion != null ? ` · v${pack.packVersion}` : ''}`
+})));
 
 type LoadOptions = { silent?: boolean; force?: boolean };
 

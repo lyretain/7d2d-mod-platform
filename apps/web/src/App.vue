@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router';
 import { navigationFailed } from './router';
 import ToastHost from './components/ToastHost.vue';
 import ConfirmHost from './components/ConfirmHost.vue';
+import UiTooltip from './components/UiTooltip.vue';
 import { t } from './i18n';
 import { showToast } from './stores/toast';
 
@@ -30,4 +31,5 @@ onMounted(() => {
   <div v-else class="grid min-h-screen place-items-center text-sm text-gray-400" role="status">{{ t('nav.loading') }}</div>
   <ConfirmHost />
   <ToastHost />
+  <UiTooltip />
 </template>

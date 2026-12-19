@@ -27,6 +27,7 @@ import { createChunkUploadStore, DEFAULT_CHUNK_BYTES, receiveExactBytes } from '
 import { buildServerModBundleZip, cleanupServerModBundle, serverBundleFileName, serverModsForBundle } from './server-bundle.js';
 
 const ADMIN_HTML_V2 = readFileSync(new URL('./admin.html', import.meta.url), 'utf8');
+const FORM_CONTROLS_CSS = readFileSync(new URL('./form-controls.css', import.meta.url));
 const WEB_DIST = path.resolve(fileURLToPath(new URL('../../web/dist/', import.meta.url)));
 
 function spaIndexPath() {
@@ -81,6 +82,7 @@ function isSpaReserved(pathname) {
     || pathname === '/metrics'
     || pathname === '/guide'
     || pathname === '/admin-i18n.js'
+    || pathname === '/form-controls.css'
     || pathname === '/legacy';
 }
 
@@ -168,6 +170,10 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
         const body = readFileSync(new URL('./admin-i18n.js', import.meta.url));
         res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' });
         return res.end(body);
+      }
+      if (req.method === 'GET' && pathname === '/form-controls.css') {
+        res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'content-length': FORM_CONTROLS_CSS.length, 'cache-control': 'no-cache' });
+        return res.end(FORM_CONTROLS_CSS);
       }
       if (req.method === 'GET' && pathname === '/legacy') {
         return sendHtml(res, ADMIN_HTML_V2);

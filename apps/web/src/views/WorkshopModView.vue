@@ -1,27 +1,34 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, shallowRef } from 'vue';
+import { Check, ChevronDown, Plus, Upload } from 'lucide-vue-next';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api/client';
 import { uploadContentZips, zipFilesFrom } from '../lib/content-upload';
 import type { UploadProgress } from '../api/client';
 import UiModal from '../components/UiModal.vue';
+import UiChoice from '../components/UiChoice.vue';
+import UiSelect from '../components/UiSelect.vue';
 import UiProgress from '../components/UiProgress.vue';
 import ContentFileList from '../components/ContentFileList.vue';
 import { useLatestRequest } from '../composables/useLatestRequest';
 import { i18n, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
 import { prettyBytes } from '../lib/format';
-import { catalog, fetchMod, invalidatePacks, loadPacks, type ContentItem, type ModRow } from '../stores/catalog';
+import { catalog, fetchMod, invalidatePacks, loadPacks, packOptions, type ContentItem, type ModRow } from '../stores/catalog';
 import { can } from '../stores/session';
 import { ensureAdult, isAdultMod, isAdultVerified } from '../stores/adult';
 import { showToast } from '../stores/toast';
 import R18Badge from '../components/R18Badge.vue';
+import ModEmblem from '../components/ModEmblem.vue';
 
+defineProps<{ selected: boolean }>();
+defineEmits<{ toggle: [id: string] }>();
 const route = useRoute();
 const router = useRouter();
 const id = String(route.params.id);
 const detailRequest = useLatestRequest();
 const mod = shallowRef<ModRow | null>(null);
+const failed = ref(false);
 const contents = shallowRef<ContentItem[]>([]);
 const picked = reactive<Record<string, string[]>>({});
 const license = ref(false);
@@ -35,6 +42,7 @@ const packGame = ref('');
 const packId = ref('');
 
 const slots = computed(() => mod.value?.contentSlots || []);
+const slotOptions = computed(() => slots.value.map(slot => ({ value: slot.id, label: slot.label || slot.path })));
 const slotTotal = computed(() => Object.values(mod.value?.contentCounts || {}).reduce((sum, n) => sum + n, 0));
 
 function itemsFor(slotId: string) {
@@ -52,6 +60,7 @@ async function toggleContent(slotId: string, contentId: string) {
 
 async function load() {
   const signal = detailRequest.begin();
+  failed.value = false;
   try {
     const detail = await fetchMod(id, signal);
     if (signal.aborted) return false;
@@ -60,7 +69,10 @@ async function load() {
     if (!upload.slotId && slots.value[0]) upload.slotId = slots.value[0].id;
     return true;
   } catch (error) {
-    if (!signal.aborted) fail(error);
+    if (!signal.aborted) {
+      failed.value = true;
+      fail(error);
+    }
     return false;
   }
 }
@@ -162,7 +174,7 @@ async function submitDialog() {
   }
 }
 
-onMounted(async () => {
+async function openMod() {
   if (!await load()) return;
   if (isAdultMod(mod.value) && !isAdultVerified()) {
     const verified = await ensureAdult();
@@ -173,26 +185,50 @@ onMounted(async () => {
     }
     await load();
   }
-});
+}
+onMounted(openMod);
 </script>
 
 <template>
-  <div class="space-y-4" :data-lang="i18n.lang">
-    <div class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-      <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('mod.levelMod') }}</p>
-      <h2 class="text-lg font-semibold text-gray-800 dark:text-white/90">
-        {{ mod?.name || route.params.id }}
-        <R18Badge v-if="isAdultMod(mod)" class="ml-2 align-middle" />
-      </h2>
-      <p class="text-theme-xs text-gray-500">{{ mod?.author || t('ws.unknownAuthor') }} · v{{ mod?.latestVersion || '—' }} · {{ prettyBytes(mod?.artifactSize || 0) }}</p>
-      <p class="mt-3 text-sm text-gray-600 dark:text-gray-300">{{ mod?.redacted ? t('r18.hidden') : (mod?.description || t('ws.noDesc')) }}</p>
+  <div v-if="failed || !mod" class="surface p-6 text-center text-sm text-gray-400">
+    <p role="status">{{ t(failed ? 'nav.loadError' : 'nav.loading') }}</p>
+    <button v-if="failed" class="btn-secondary mt-3" @click="openMod">{{ t('nav.retry') }}</button>
+  </div>
+  <div v-else class="space-y-4 wrap-anywhere" :data-lang="i18n.lang">
+    <section class="surface p-5">
+      <div class="flex flex-wrap items-center gap-3">
+        <ModEmblem :mod="mod" />
+        <div class="min-w-32 flex-1">
+          <h2 class="text-xl font-semibold text-white">
+            {{ mod.name || id }}
+            <R18Badge v-if="isAdultMod(mod)" class="ml-2 align-middle" />
+          </h2>
+          <p class="mt-1 text-sm text-gray-400">{{ mod.author || t('ws.unknownAuthor') }} · v{{ mod.latestVersion || '—' }}</p>
+        </div>
+        <button v-if="can('pack.publish')" class="btn-secondary" :aria-pressed="selected" @click="$emit('toggle', id)">
+          <component :is="selected ? Check : Plus" :size="17" class="text-brand-400" aria-hidden="true" />
+          {{ t(selected ? 'ws.remove' : 'ws.add') }}
+        </button>
+      </div>
+      <dl class="mt-5 grid grid-cols-2 gap-4 border-t border-gray-800 pt-4 text-sm xl:grid-cols-4">
+        <div><dt class="field">{{ t('ws.game') }}</dt><dd>{{ mod.gameVersions?.join(', ') || t('ws.noGame') }}</dd></div>
+        <div><dt class="field">{{ t('ws.side') }}</dt><dd>{{ t(`ws.${mod.installSide || 'both'}`) }} {{ mod.containsDll ? '· DLL' : '' }}</dd></div>
+        <div><dt class="field">{{ t('col.size') }}</dt><dd>{{ prettyBytes(mod.artifactSize || 0) }}</dd></div>
+        <div><dt class="field">{{ t('ws.sortDownloads') }}</dt><dd>{{ mod.downloads || 0 }}</dd></div>
+      </dl>
+      <p v-if="mod.redacted || mod.description" class="mt-5 text-sm leading-relaxed whitespace-pre-line text-gray-300">{{ mod.redacted ? t('r18.hidden') : mod.description }}</p>
+      <div v-if="mod.dependsOn?.length" class="mt-4 flex flex-wrap items-center gap-2 text-sm">
+        <span class="text-gray-400">{{ t('mod.depends') }}</span>
+        <router-link v-for="dep in mod.dependsOn" :key="dep" :to="`/workshop/${encodeURIComponent(dep)}`" class="chip min-h-9 hover:underline">
+          {{ catalog.mods.find(row => row.id === dep)?.name || dep }}
+        </router-link>
+      </div>
       <p v-if="slotTotal" class="mt-2 text-theme-xs text-gray-500">{{ t('ws.slotCount', { n: slotTotal }) }}</p>
-    </div>
-    <div class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-      <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('mod.levelSlots') }}</p>
-      <p v-if="!slots.length" class="text-sm text-gray-500">{{ t('mod.slotsEmpty') }}</p>
+    </section>
+    <div v-if="slots.length" class="surface p-5">
+      <h3 class="mb-3 text-base font-semibold">{{ t('mod.slots') }}</h3>
       <div v-for="slot in slots" :key="slot.id" class="mb-4 last:mb-0">
-        <h3 class="mb-1 text-sm font-medium text-gray-800 dark:text-white/90">{{ slot.label || slot.path }}</h3>
+        <h4 class="mb-1 text-sm font-medium text-gray-800 dark:text-white/90">{{ slot.label || slot.path }}</h4>
         <p class="mb-2 text-theme-xs text-gray-400">{{ slot.path }}</p>
         <ContentFileList
           :items="itemsFor(slot.id)"
@@ -202,32 +238,33 @@ onMounted(async () => {
         />
       </div>
     </div>
-    <div v-if="slots.length" class="rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
-      <p class="mb-1 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('ws.uploadModel') }}</p>
+    <details v-if="slots.length" class="surface group px-5 pb-4">
+      <summary class="flex min-h-11 cursor-pointer items-center gap-2 pt-4 text-sm font-semibold">
+        <Upload :size="16" class="text-brand-400" aria-hidden="true"/>{{ t('ws.uploadModel') }}
+        <ChevronDown :size="16" class="ml-auto text-gray-400 group-open:rotate-180" aria-hidden="true"/>
+      </summary>
       <p class="mb-3 text-theme-xs text-gray-500">{{ t('ws.uniqueHint') }}</p>
       <div class="grid gap-3 sm:grid-cols-2">
         <div>
-          <label class="field">{{ t('mod.slots') }}</label>
-          <select v-model="upload.slotId" class="input">
-            <option v-for="slot in slots" :key="slot.id" :value="slot.id">{{ slot.label || slot.path }}</option>
-          </select>
+          <label for="upload-slot" class="field">{{ t('mod.slots') }}</label>
+          <UiSelect id="upload-slot" v-model="upload.slotId" :options="slotOptions" :label="t('mod.slots')" />
         </div>
         <div>
-          <label class="field">{{ t('content.name') }}</label>
-          <input v-model="upload.name" class="input" :placeholder="t('ws.phModelName')">
+          <label for="upload-name" class="field">{{ t('content.name') }}</label>
+          <input id="upload-name" v-model="upload.name" class="input" :placeholder="t('ws.phModelName')">
         </div>
       </div>
-      <label class="field">{{ t('content.desc') }}</label>
-      <textarea v-model="upload.description" class="input min-h-20" :placeholder="t('ws.phModelDesc')"></textarea>
-      <label class="mb-3 mt-3 flex items-center gap-2 text-sm text-gray-500"><input v-model="upload.r18" type="checkbox"><span>{{ t('r18.declare') }}</span></label>
-      <label class="mb-3 flex items-center gap-2 text-sm text-gray-500"><input v-model="license" type="checkbox"><span>{{ t('mod.license') }}</span></label>
+      <label for="upload-desc" class="field mt-3">{{ t('content.desc') }}</label>
+      <textarea id="upload-desc" v-model="upload.description" class="input min-h-20" :placeholder="t('ws.phModelDesc')"></textarea>
+      <UiChoice v-model="upload.r18" class="mt-3">{{ t('r18.declare') }}</UiChoice>
+      <UiChoice v-model="license" class="mb-3">{{ t('mod.license') }}</UiChoice>
       <p class="mb-3 text-theme-xs text-gray-500">{{ t('content.batchHint') }}</p>
       <label class="drop-zone mb-3">
         <input type="file" accept=".zip" multiple :disabled="Boolean(busy)" @change="submitContents(($event.target as HTMLInputElement).files, $event.target as HTMLInputElement)">
         <span>{{ t('ws.submitContent') }}{{ busy ? ' …' : '' }}</span>
       </label>
       <UiProgress :active="progress.active" :value="progress.percent" :label="progress.label" />
-    </div>
+    </details>
     <div v-if="can('pack.publish') && slots.length" class="flex flex-wrap gap-2">
       <button type="button" class="btn-primary" @click="openDialog('create')">{{ t('ws.joinAndPick') }}</button>
       <button type="button" class="btn-secondary" @click="openDialog('add')">{{ t('ws.addExisting') }}</button>
@@ -239,17 +276,15 @@ onMounted(async () => {
       @close="dialogOpen = false"
     >
       <div v-if="dialogMode === 'create'">
-        <label class="field">{{ t('ws.dlgName') }}</label>
-        <input v-model="packName" class="input mb-3" :placeholder="t('ws.phName')">
-        <label class="field">{{ t('ws.dlgGame') }}</label>
-        <input v-model="packGame" class="input mb-3" placeholder="3.5.0">
+        <label for="detail-name" class="field">{{ t('ws.dlgName') }}</label>
+        <input id="detail-name" v-model="packName" class="input mb-3" :placeholder="t('ws.phName')">
+        <label for="detail-game" class="field">{{ t('ws.dlgGame') }}</label>
+        <input id="detail-game" v-model="packGame" class="input mb-3" placeholder="3.5.0">
       </div>
       <div v-else>
-        <label class="field">{{ t('ws.dlgPack') }}</label>
-        <select v-model="packId" class="input mb-3">
-          <option value="">{{ t('pack.select') }}</option>
-          <option v-for="pack in catalog.packs" :key="pack.id" :value="pack.id">{{ pack.name || pack.id }}</option>
-        </select>
+        <label for="detail-pack" class="field">{{ t('ws.dlgPack') }}</label>
+        <UiSelect id="detail-pack" v-model="packId" class="mb-3" :options="packOptions"
+          :label="t('ws.dlgPack')" :placeholder="t('pack.select')" />
       </div>
       <div class="flex gap-2">
         <button type="button" class="btn-secondary flex-1" @click="dialogOpen = false">{{ t('cancel') }}</button>

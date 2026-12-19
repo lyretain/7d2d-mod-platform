@@ -6,15 +6,15 @@
   <title>Hordepin</title>
   <style>
     :root {
-      --bg: #101114;
-      --side: #16181d;
-      --card: #1c1f26;
-      --line: #2c313c;
-      --text: #e8e6e1;
-      --muted: #8b909c;
-      --accent: #e8a317;
-      --danger: #b33a2f;
-      --ok: #2f7a4f;
+      --bg: #11161a;
+      --side: #0c1014;
+      --card: #191f24;
+      --line: #2c353b;
+      --text: #f2f4f7;
+      --muted: #b5bec6;
+      --accent: #f6b547;
+      --danger: #bd3936;
+      --ok: #09725e;
       --warn: #8a6a1a;
     }
     * { box-sizing: border-box; }
@@ -69,10 +69,15 @@
     h2 { margin: 0 0 8px; font-size: 15px; }
     p.hint { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
     label.field { display: block; margin: 8px 0 4px; color: var(--muted); font-size: 12px; }
-    input, select, button, textarea { width: 100%; padding: 9px 10px; margin: 0 0 8px; background: #14171d; color: #fff; border: 1px solid #3a404c; border-radius: 7px; }
-    input:focus, select:focus { outline: none; border-color: #8a6918; }
-    button { background: var(--danger); border: 0; cursor: pointer; font-weight: 650; }
+    input, select, textarea { margin: 0 0 8px; }
+    button { width: 100%; min-height: 44px; padding: 9px 12px; margin: 0 0 8px; border-radius: 8px; background: var(--accent); color: var(--control-bg); border: 0; cursor: pointer; font-weight: 650; }
+    button.secondary, button.ghost, button.ok, .danger button { color: var(--text); }
+    .danger button, button.destructive { background: var(--danger); color: white; }
     button.secondary { background: #2a2f38; }
+    .lang-switch button { color: var(--text); }
+    button:enabled:hover { filter: brightness(1.12); }
+    .chip button { min-height: 24px; color: var(--muted); }
+    .row > div, .three > div, .workshop-toolbar > div { min-width: 0; }
     button.ok { background: var(--ok); }
     button.ghost { width: auto; margin: 0; background: #2a2f38; }
     .actions { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -84,7 +89,6 @@
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .three { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
     .check { display: flex; align-items: center; gap: 8px; margin: 8px 0 12px; color: var(--muted); }
-    .check input { width: auto; margin: 0; }
     .depends-box { max-height: 160px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 0 0 12px; }
     .depends-box .check { margin: 6px 0; }
     .content-box { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 0 0 12px; }
@@ -95,12 +99,13 @@
     .pager button { width: auto; min-width: 0; margin: 0; flex: 0; }
     input[readonly] { color: var(--muted); cursor: default; }
     .picker { position: relative; margin: 0 0 8px; }
-    .picker-btn { width: 100%; margin: 0; text-align: left; background: #14171d; color: var(--text); border: 1px solid #3a404c; font-weight: 500; }
-    .picker-btn:hover { background: #1a1e26; }
+    button.picker-btn { margin: 0; text-align: left; padding-right: 40px; background: var(--control-chevron) no-repeat right 12px center var(--control-bg); }
+    .picker-btn:hover { background-color: #1a1e26; }
     .picker-menu { position: absolute; z-index: 12; left: 0; right: 0; top: calc(100% + 4px); max-height: 260px; overflow: auto; background: #1c1f26; border: 1px solid #3a404c; border-radius: 7px; box-shadow: 0 12px 28px rgba(0, 0, 0, .4); }
     .picker-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; margin: 0; color: var(--text); cursor: pointer; }
     .picker-item:hover { background: #222733; }
-    .picker-item input { width: auto; margin: 2px 0 0; }
+    .picker-item:has(:checked), .depends-box .check:has(:checked) { background: #29241d; color: var(--accent); }
+    .depends-box .check { padding: 4px 8px; border-radius: 6px; }
     .picker-item strong { display: block; }
     .picker-item span { color: var(--muted); font-size: 12px; }
     .picker-empty { margin: 0; padding: 14px; color: var(--muted); text-align: center; }
@@ -188,6 +193,7 @@
     #setup, #gate { flex-direction: column; }
     #setup .site-footer, #gate .site-footer { width: min(1080px, 100%); margin: 24px auto 0; }
   </style>
+  <link rel="stylesheet" href="/form-controls.css">
 </head>
 <body>
 <div id="toast" class="toast" hidden></div>
@@ -493,7 +499,7 @@
           <button onclick="createServer()" data-i18n="srv.create">登记服务器</button>
           <button class="secondary" onclick="updateServer()" data-i18n="srv.update">更新绑定</button>
           <button class="secondary" onclick="resetServerToken()" data-i18n="srv.resetToken">重置 ServerToken</button>
-          <button onclick="deleteServer()" data-i18n="srv.delete">删除服务器</button>
+          <button class="destructive" onclick="deleteServer()" data-i18n="srv.delete">删除服务器</button>
           <button class="secondary" onclick="loadServers()" data-i18n="srv.refresh">刷新状态</button>
         </div>
         <div class="actions">
@@ -526,7 +532,7 @@
         <label class="field" data-i18n="srv.pauseReason">停发原因</label>
         <input id="pauseReason" data-i18n-placeholder="srv.phReason" placeholder="可选">
         <div class="actions">
-          <button onclick="pauseDistribution(true)" data-i18n="srv.pause">紧急停止分发</button>
+          <button class="destructive" onclick="pauseDistribution(true)" data-i18n="srv.pause">紧急停止分发</button>
           <button class="ok" onclick="pauseDistribution(false)" data-i18n="srv.resume">恢复分发</button>
         </div>
       </article>
@@ -605,7 +611,7 @@
       <label class="field" data-i18n="ws.dlgPack">加入哪个 Pack</label>
       <select id="workshopPackId"><option value="" data-i18n="pack.select">请选择 Pack</option></select>
     </div>
-    <label class="check"><input id="workshopPublish" type="checkbox" checked> <span data-i18n="ws.dlgPublish">同时发布新的 Release</span></label>
+    <label class="check"><input id="workshopPublish" type="checkbox" role="switch" checked> <span data-i18n="ws.dlgPublish">同时发布新的 Release</span></label>
     <div class="actions">
       <button class="secondary" onclick="closeWorkshopDialog()" data-i18n="cancel">取消</button>
       <button id="workshopDialogSubmit" onclick="submitWorkshopDialog()" data-i18n="confirm">确定</button>
@@ -637,6 +643,39 @@ function localeTag() {
   return (window.I18N && window.I18N.currentLang() === 'en') ? 'en' : 'zh-CN';
 }
 
+// Associate existing labels before wrapping the number fields.
+document.querySelectorAll('label.field:not([for])').forEach(label => {
+  const control = label.nextElementSibling;
+  if (control?.id && control.matches('input,select,textarea')) label.htmlFor = control.id;
+});
+document.querySelectorAll('input[type="number"]').forEach(input => {
+  input.required = true;
+  input.inputMode = 'numeric';
+  const group = document.createElement('div');
+  group.className = 'number-stepper';
+  input.replaceWith(group);
+  const buttons = [-1, 1].map(direction => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-controls', input.id);
+    button.textContent = direction < 0 ? '−' : '+';
+    button.onclick = () => {
+      if (direction < 0) input.stepDown();
+      else input.stepUp();
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    return button;
+  });
+  group.append(buttons[0], input, buttons[1]);
+  function updateBounds() {
+    buttons[0].disabled = input.valueAsNumber <= Number(input.min);
+    buttons[1].disabled = input.valueAsNumber >= Number(input.max);
+  }
+  input.addEventListener('input', updateBounds);
+  updateBounds();
+});
+
 function applyI18n() {
   const lang = window.I18N ? window.I18N.currentLang() : 'zh';
   document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
@@ -647,6 +686,11 @@ function applyI18n() {
   });
   document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
     el.placeholder = t(el.getAttribute('data-i18n-placeholder'));
+  });
+  document.querySelectorAll('.number-stepper input').forEach(input => {
+    const field = input.labels[0].textContent;
+    input.previousElementSibling.setAttribute('aria-label', t('control.decrease', { field }));
+    input.nextElementSibling.setAttribute('aria-label', t('control.increase', { field }));
   });
   document.querySelectorAll('[data-i18n-title]').forEach((el) => {
     const label = t(el.getAttribute('data-i18n-title'));
@@ -944,6 +988,7 @@ function fillWorkshopPackSelect() {
   el.innerHTML = '<option value="">' + esc(t('pack.select')) + '</option>' + catalogPacks.map((pack) =>
     '<option value="' + esc(pack.id) + '">' + esc(packOptionLabel(pack)) + '</option>'
   ).join('');
+  updatePackSearch(el);
 }
 
 function refreshWorkshopDialogCopy() {
@@ -1008,6 +1053,40 @@ function packOptionLabel(pack) {
   return (pack.name || pack.id) + (pack.packVersion != null ? ' · v' + pack.packVersion : '');
 }
 
+function updatePackSearch(select) {
+  const id = select.id + '-search';
+  let search = document.getElementById(id);
+  if (catalogPacks.length <= 8 && !search) return;
+  if (!search) {
+    search = document.createElement('input');
+    search.type = 'search';
+    search.id = id;
+    search.setAttribute('aria-controls', select.id);
+    select.before(search);
+    search.oninput = () => {
+      const term = search.value.trim().toLowerCase();
+      for (const opt of select.options) {
+        opt.hidden = !!opt.value && !(opt.text + ' ' + opt.value).toLowerCase().includes(term);
+      }
+    };
+    search.onkeydown = event => {
+      if (event.isComposing || !['Enter', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const matches = [...select.options].filter(opt => opt.value && !opt.hidden);
+      if (event.key === 'Enter' && matches.length === 1) {
+        select.value = matches[0].value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      select.focus();
+    };
+    select.addEventListener('change', () => { search.value = ''; search.oninput(); });
+  }
+  search.hidden = catalogPacks.length <= 8;
+  search.placeholder = t('control.search', { field: select.labels[0].textContent });
+  search.setAttribute('aria-label', search.placeholder);
+  search.value = '';
+}
+
 function fillPackSelects(selected) {
   selected = selected || {};
   if (!Array.isArray(catalogPacks)) catalogPacks = [];
@@ -1020,6 +1099,7 @@ function fillPackSelects(selected) {
       '<option value="' + esc(pack.id) + '">' + esc(packOptionLabel(pack)) + '</option>'
     ).join('');
     if (keep && [...el.options].some((opt) => opt.value === keep)) el.value = keep;
+    updatePackSearch(el);
   });
 }
 
@@ -1576,6 +1656,7 @@ async function bindGithub() {
 
 async function createInvite() {
   try {
+    if (!inviteUses.reportValidity() || !inviteHours.reportValidity()) return;
     if (!bootstrapToken.value.trim() && !localStorage.getItem('modPlatformToken')) {
       throw new Error(t('auth.inviteNeedLogin'));
     }

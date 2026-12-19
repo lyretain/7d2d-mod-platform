@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { ArrowRight, CircleAlert, KeyRound, LoaderCircle, UserRound } from 'lucide-vue-next';
+import { computed, ref, useTemplateRef } from 'vue';
 import { useRouter } from 'vue-router';
-import { api } from '../api/client';
+import { api, friendlyError } from '../api/client';
+import PasswordInput from '../components/PasswordInput.vue';
 import AuthLayout from '../layouts/AuthLayout.vue';
-import { fail } from '../lib/feedback';
-import { i18n, t } from '../i18n';
+import { setRaw } from '../lib/feedback';
+import { t } from '../i18n';
 import { refreshSession, setToken } from '../stores/session';
 import { showToast } from '../stores/toast';
 
@@ -14,11 +16,27 @@ const username = ref('');
 const password = ref('');
 const password2 = ref('');
 const busy = ref(false);
+const tokenField = useTemplateRef('tokenField');
+const repeatField = useTemplateRef('repeatField');
+const repeatChecked = ref(false);
+const mismatch = computed(() => repeatChecked.value && !!password2.value && password.value !== password2.value);
+const problem = ref('');
+const badToken = computed(() => problem.value === 'Invalid setup token');
+const feedback = computed(() => {
+  if (badToken.value) return t('setup.badToken');
+  if (problem.value === 'Platform is already initialized') return t('setup.already');
+  return friendlyError(problem.value);
+});
 
 async function submit() {
   if (busy.value) return;
+  problem.value = '';
+  repeatChecked.value = true;
+  if (mismatch.value) {
+    repeatField.value?.focus();
+    return;
+  }
   try {
-    if (password.value !== password2.value) throw new Error(t('setup.mismatch'));
     busy.value = true;
     await api('/api/v1/setup', {
       method: 'POST',
@@ -37,8 +55,9 @@ async function submit() {
     showToast(t('setup.done'), 'ok');
     router.push('/workshop');
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    fail(message === 'Invalid setup token' ? t('setup.badToken') : message === 'Platform is already initialized' ? t('setup.already') : error);
+    problem.value = error instanceof Error ? error.message : String(error);
+    setRaw(feedback.value);
+    if (badToken.value) tokenField.value?.focus();
   } finally {
     busy.value = false;
   }
@@ -46,19 +65,60 @@ async function submit() {
 </script>
 
 <template>
-  <AuthLayout :title="t('setup.brand')" :lead="t('setup.sub')" :data-lang="i18n.lang">
-    <form @submit.prevent="submit">
-    <p class="mb-2 text-theme-xs text-brand-500">{{ t('setup.steps') }}</p>
-    <p class="mb-5 text-sm text-gray-500">{{ t('setup.hint') }}</p>
-    <label for="setup-token" class="field">{{ t('setup.token') }}</label>
-    <input id="setup-token" v-model="token" class="input mb-3" type="password" :placeholder="t('setup.phToken')" required>
-    <label for="setup-user" class="field">{{ t('setup.user') }}</label>
-    <input id="setup-user" v-model="username" class="input mb-3" autocomplete="username" :placeholder="t('setup.phUser')" required>
-    <label for="setup-password" class="field">{{ t('setup.password') }}</label>
-    <input id="setup-password" v-model="password" class="input mb-3" type="password" autocomplete="new-password" :placeholder="t('setup.phPassword')" required>
-    <label for="setup-repeat" class="field">{{ t('setup.password2') }}</label>
-    <input id="setup-repeat" v-model="password2" class="input mb-5" type="password" autocomplete="new-password" :placeholder="t('setup.phPassword2')" required>
-    <button type="submit" class="btn-primary w-full" :disabled="busy">{{ busy ? t('nav.loading') : t('setup.submit') }}</button>
+  <AuthLayout :title="t('setup.brand')">
+    <form class="grid gap-3 sm:gap-4" :aria-busy="busy" @input="problem = ''" @submit.prevent="submit">
+      <div>
+        <label for="setup-token" class="field">{{ t('setup.token') }}</label>
+        <div class="auth-control">
+          <KeyRound :size="18" aria-hidden="true" />
+          <input
+            id="setup-token" ref="tokenField" v-model="token" class="input" type="password" autocomplete="off"
+            :placeholder="t('setup.phToken')" :readonly="busy" required
+            :aria-invalid="badToken" :aria-describedby="badToken ? 'token-error token-hint' : 'token-hint'"
+          >
+        </div>
+        <p v-if="badToken" id="token-error" class="mt-2 flex items-start gap-2 text-sm text-error-500" role="alert">
+          <CircleAlert class="mt-0.5 shrink-0" :size="16" aria-hidden="true" />{{ feedback }}
+        </p>
+        <p id="token-hint" class="mt-1.5 text-sm text-gray-400 sm:mt-2 sm:leading-relaxed">{{ t('setup.hint') }}</p>
+      </div>
+      <div>
+        <label for="setup-user" class="field">{{ t('setup.user') }}</label>
+        <div class="auth-control">
+          <UserRound :size="18" aria-hidden="true" />
+          <input
+            id="setup-user" v-model.trim="username" class="input" name="username" autocomplete="username"
+            autocapitalize="none" autocorrect="off" spellcheck="false" minlength="3" maxlength="32"
+            :placeholder="t('setup.phUser')" :readonly="busy" required
+          >
+        </div>
+      </div>
+      <div>
+        <label for="setup-password" class="field">{{ t('setup.password') }}</label>
+        <PasswordInput
+          id="setup-password" v-model="password" name="password" autocomplete="new-password"
+          :placeholder="t('setup.phPassword')" minlength="10" :readonly="busy"
+        />
+      </div>
+      <div>
+        <label for="setup-repeat" class="field">{{ t('setup.password2') }}</label>
+        <PasswordInput
+          id="setup-repeat" ref="repeatField" v-model="password2" name="repeat" autocomplete="new-password"
+          :placeholder="t('setup.phPassword2')" :readonly="busy" :aria-invalid="mismatch"
+          :aria-describedby="mismatch ? 'repeat-error' : undefined" @blur="repeatChecked = true"
+        />
+        <p v-if="mismatch" id="repeat-error" role="alert" class="mt-2 flex items-start gap-2 text-sm text-error-500">
+          <CircleAlert class="mt-0.5 shrink-0" :size="16" aria-hidden="true" />{{ t('setup.mismatch') }}
+        </p>
+      </div>
+      <p v-if="problem && !badToken" role="alert" class="flex items-start gap-2 text-sm text-error-500">
+        <CircleAlert class="mt-0.5 shrink-0" :size="16" aria-hidden="true" />{{ feedback }}
+      </p>
+      <button type="submit" class="btn-primary mt-1 w-full" :disabled="busy">
+        <LoaderCircle v-if="busy" class="motion-safe:animate-spin" :size="18" aria-hidden="true" />
+        {{ busy ? t('nav.loading') : t('setup.submit') }}
+        <ArrowRight v-if="!busy" :size="18" aria-hidden="true" />
+      </button>
     </form>
   </AuthLayout>
 </template>

@@ -29,17 +29,17 @@ const groups = computed(() => ['library', 'manage'].map(group => ({
       <div v-for="{ group, items } in groups" :key="group" class="mb-6 space-y-1">
         <p v-if="wide" class="px-3 pt-2 pb-1.5 text-xs font-medium tracking-wider text-gray-500">{{ t(`nav.${group}`) }}</p>
         <router-link v-for="item in items" :key="item.id" :to="`/${item.id}`"
-          :aria-current="route.name === item.id ? 'page' : undefined" :title="t(`nav.${item.id}`)"
+          :aria-current="route.name === item.id ? 'page' : undefined"
           :aria-label="t(`nav.${item.id}`)" class="menu-item" :class="route.name === item.id ? 'menu-item-active' : 'menu-item-inactive'" @click="close">
           <component :is="icons[item.id]" :size="18" aria-hidden="true"/>
           <span v-if="wide">{{ t(`nav.${item.id}`) }}</span>
         </router-link>
       </div>
       <div class="space-y-1 border-t border-gray-800 pt-4">
-        <router-link to="/about" class="menu-item" :class="route.path === '/about' ? 'menu-item-active' : 'menu-item-inactive'" :title="t('about.downloads')" :aria-label="t('about.downloads')" @click="close">
+        <router-link to="/about" class="menu-item" :class="route.path === '/about' ? 'menu-item-active' : 'menu-item-inactive'" :aria-label="t('about.downloads')" @click="close">
           <Download :size="18"/><span v-if="wide">{{ t('about.downloads') }}</span>
         </router-link>
-        <a :href="`/guide?lang=${i18n.lang}`" class="menu-item menu-item-inactive" :title="t('guide')" :aria-label="t('guide')">
+        <a :href="`/guide?lang=${i18n.lang}`" class="menu-item menu-item-inactive" :aria-label="t('guide')">
           <BookOpen :size="18"/><span v-if="wide">{{ t('guide') }}</span>
         </a>
       </div>
