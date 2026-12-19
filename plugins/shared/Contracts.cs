@@ -31,8 +31,12 @@ namespace ModPlatform.Shared
         [DataMember(Name = "packId")] public string PackId { get; set; }
         [DataMember(Name = "packVersion")] public int PackVersion { get; set; }
         [DataMember(Name = "gameVersion")] public string GameVersion { get; set; }
+        [DataMember(Name = "issuedAt")] public string IssuedAt { get; set; }
+        [DataMember(Name = "expiresAt")] public string ExpiresAt { get; set; }
         [DataMember(Name = "mods")] public List<ManifestMod> Mods { get; set; }
         [DataMember(Name = "signing")] public ManifestSignature Signing { get; set; }
+        // Not a wire field. Never reconstruct signed bytes from the lossy DTO.
+        internal VerifiedManifest Proof;
     }
 
     [DataContract]

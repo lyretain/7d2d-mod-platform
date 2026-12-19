@@ -31,7 +31,17 @@ Restore drill: once a quarter, restore a backup on an empty machine, pull the la
 3. `POST /api/v1/packs/:id/rollback` with that `releaseId`. Rollback can affect saves.
 4. To stop downloads immediately: `POST /api/v1/admin/distribution` with `{ "paused": true }`.
 5. Channels should receive the webhook; player updaters see 503.
-6. After the console recovers, the server guardian syncs the rolled-back Pack.
+6. Once the console and distribution are back, Guardian with `syncBeforeStart` syncs the rolled-back Pack before the next server start.
+
+## Dedicated server Guardian
+
+Copy `deploy/guardian.config.example.json`, set paths, Pack and server credentials, then run `node apps/agent/src/guardian.js --config deploy/guardian.config.json`. Point `command` directly at the foreground server executable, not a script that launches it and exits.
+
+- `restartPolicy` defaults to `never`: run once and return the child exit code (1 for a failed sync, spawn error or termination by signal). When systemd or another supervisor handles restarts, keep this default and set restart limits there.
+- Explicitly select `on-failure` for automatic retries. With `syncBeforeStart`, each attempt syncs before launching. A failed sync without fallback, a spawn error or an abnormal exit in under 60 seconds counts as one failure. Guardian exits at `maxRestartFailures` consecutive failures (default 3, i.e. two retries). Delays double from 1 second up to 30 seconds. An abnormal exit after at least 60 seconds resets the count and restarts the delay at 1 second.
+- Clean exits never restart. On `SIGINT` / `SIGTERM`, Guardian cancels backoff, prevents new starts, forwards the signal to the direct child if running, waits for it to exit and returns 0. Process failure counts last only for this Guardian run. Sync failures also have a separate `Mods/.modplatform/restart-breaker.json` that pauses sync for 30 minutes at the same threshold.
+
+Failed sync blocks startup by default. Reusing the installed Pack requires `allowStartOnSyncFailure: true` and an explicit `packId`, not just a server address. `Mods/.modplatform/last-good-manifest.json` must be unexpired and verifiable with the pinned or locally trusted key. `state.json` must match the Pack, version, game version, signing key and server Mod records, with managed directories present and no pending transaction. This does not restore files or confirm current remote revocations. Disable fallback during emergency pauses and rollbacks.
 
 ## Key leak
 

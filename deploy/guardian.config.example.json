@@ -8,9 +8,10 @@
   "modsDir": "C:\\7DTD\\Mods",
   "syncBeforeStart": true,
   "allowStartOnSyncFailure": false,
+  "restartPolicy": "never",
   "maxRestartFailures": 3,
-  "command": "C:\\7DTD\\startdedicated.bat",
-  "args": [],
+  "command": "C:\\7DTD\\7DaysToDieServer.exe",
+  "args": ["-logfile", "C:\\7DTD\\logs\\latest.log", "-batchmode", "-nographics", "-configfile=serverconfig.xml", "-dedicated"],
   "cwd": "C:\\7DTD",
   "logFile": "C:\\7DTD\\logs\\latest.log",
   "environment": {}

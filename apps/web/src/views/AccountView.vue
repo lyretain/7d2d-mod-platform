@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
 import { i18n, t } from '../i18n';
 import { fail, ok, setRaw } from '../lib/feedback';
-import { refreshSession, session } from '../stores/session';
+import { can, refreshSession, session } from '../stores/session';
 import { ensureAdult, isAdultVerified } from '../stores/adult';
 import { showToast } from '../stores/toast';
 
@@ -14,20 +14,21 @@ const route = useRoute();
 const router = useRouter();
 const activateCode = ref('');
 const bootstrapToken = ref('');
-const inviteRole = ref('community');
+const inviteRole = ref(can('invite.community') ? 'community' : 'developer');
 const inviteUses = ref(1);
 const inviteHours = ref(168);
 const inviteResult = ref('');
+const inviting = ref(false);
 
-const section = computed(() => String(route.params.section || 'age'));
+const section = computed(() => sections.value.find(item => item.id === route.params.section)?.id || 'identity');
 const sections = computed(() => [
-  { id: 'age', title: t('account.navAge'), hint: isAdultVerified() ? t('r18.verified') : t('r18.notVerified') },
   { id: 'identity', title: t('account.navIdentity'), hint: t('account.title') },
-  { id: 'invite', title: t('account.navInvite'), hint: t('account.createInvite') }
+  { id: 'age', title: t('account.navAge'), hint: isAdultVerified() ? t('r18.verified') : t('r18.notVerified') },
+  ...(can('invite.community') || can('invite.developer') ? [{ id: 'invite', title: t('account.navInvite'), hint: t('account.createInvite') }] : [])
 ]);
 
 function selectSection(id: string) {
-  if (id === 'age') {
+  if (id === 'identity') {
     if (route.params.section) router.push('/account');
     return;
   }
@@ -50,9 +51,12 @@ async function activateDeveloper() {
 
 async function bindGithub() {
   try {
-    const token = localStorage.getItem('modPlatformToken') || '';
-    const response = await fetch('/api/v1/auth/github', { headers: { authorization: `Bearer ${token}` } });
-    if (response.status === 503) {
+    const redirect = await api<{ location: string }>('/api/v1/auth/github', { headers: { accept: 'application/json' } })
+      .catch(error => {
+        if (error instanceof ApiError && error.status === 503) return null;
+        throw error;
+      });
+    if (!redirect) {
       const login = window.prompt(t('auth.githubUser'));
       if (!login) throw new Error(t('cancelled'));
       const result = await api('/api/v1/auth/github/bind', { method: 'POST', body: JSON.stringify({ id: login, login }) });
@@ -60,17 +64,15 @@ async function bindGithub() {
       await refreshSession();
       return;
     }
-    if (response.redirected || response.status === 302) {
-      window.location.href = response.url;
-      return;
-    }
-    window.location.href = '/api/v1/auth/github';
+    window.location.assign(redirect.location);
   } catch (error) {
     fail(error);
   }
 }
 
 async function createInvite() {
+  if (inviting.value) return;
+  inviting.value = true;
   try {
     if (!bootstrapToken.value.trim() && !localStorage.getItem('modPlatformToken')) {
       throw new Error(t('auth.inviteNeedLogin'));
@@ -92,12 +94,10 @@ async function createInvite() {
     const text = message === 'Login required' ? t('auth.loginRequired') : message === 'Administrator role required' ? t('auth.notAdmin') : message;
     inviteResult.value = text;
     fail(text);
+  } finally {
+    inviting.value = false;
   }
 }
-
-onMounted(() => {
-  inviteResult.value = t('account.inviteOnce');
-});
 </script>
 
 <template>
@@ -141,15 +141,15 @@ onMounted(() => {
           <div>
             <label class="field">{{ t('account.role') }}</label>
             <select v-model="inviteRole" class="input">
-              <option value="community">{{ t('account.roleCommunity') }}</option>
-              <option value="developer">{{ t('account.roleDeveloper') }}</option>
+              <option v-if="can('invite.community')" value="community">{{ t('account.roleCommunity') }}</option>
+              <option v-if="can('invite.developer')" value="developer">{{ t('account.roleDeveloper') }}</option>
             </select>
           </div>
           <div><label class="field">{{ t('account.uses') }}</label><input v-model.number="inviteUses" class="input" type="number" min="1" max="100"></div>
           <div><label class="field">{{ t('account.hours') }}</label><input v-model.number="inviteHours" class="input" type="number" min="1" max="8760"></div>
         </div>
-        <button type="button" class="btn-primary mt-3" @click="createInvite">{{ t('account.createInvite') }}</button>
-        <pre class="mt-4 max-h-56 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs text-gray-300">{{ inviteResult }}</pre>
+        <button type="button" class="btn-primary mt-3" :disabled="inviting" @click="createInvite">{{ t('account.createInvite') }}</button>
+        <pre class="mt-4 max-h-56 overflow-auto rounded-lg bg-gray-950 p-3 text-theme-xs text-gray-300">{{ inviteResult || t('account.inviteOnce') }}</pre>
       </div>
     </HierarchyShell>
   </div>

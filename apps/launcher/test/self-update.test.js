@@ -10,14 +10,14 @@ import { JsonStore } from '../../api/src/store.js';
 import { sha256 } from '../../api/src/util.js';
 import { createStoredZip } from '../../updater/test/zip-helper.js';
 import { verifyManifest } from '../../updater/src/verify.js';
-import { applyLauncherUpdate, checkLauncherUpdate, findInstallRoot } from '../src/self-update.js';
-import { compareVersions, isNewerVersion, normalizePlatform } from '../src/version.js';
+import { applyLauncherUpdate, checkLauncherUpdate, findInstallRoot, relaunchCommand } from '../src/self-update.js';
+import { compareVersions, isNewerVersion, LAUNCHER_VERSION, normalizePlatform } from '../src/version.js';
 
 function launcherZip(script = 'console.log("v2")') {
   return createStoredZip({
     'apps/launcher/src/cli.js': script,
     'ModPlatformLauncher.cmd': '@echo off\n',
-    'package.json': '{"name":"mod-platform-launcher"}'
+    'package.json': JSON.stringify({ name: 'mod-platform-launcher', version: LAUNCHER_VERSION })
   });
 }
 
@@ -49,6 +49,14 @@ test('compares launcher versions and normalizes platforms', () => {
   assert.equal(normalizePlatform('macos'), 'darwin');
 });
 
+test('portable relaunch passes argv directly to bundled Node without cmd.exe', () => {
+  const root = path.resolve('Games & Mods');
+  const args = ['join', '--game-dir', 'C:\\My Games\\', '--name', '玩家 "A" & B', '', '--no-launch'];
+  assert.deepEqual(relaunchCommand(root, args), [
+    path.join(root, 'node.exe'), path.join(root, 'apps', 'launcher', 'src', 'cli.js'), ...args
+  ]);
+});
+
 test('findInstallRoot only accepts a portable launcher folder', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'mod-platform-portable-'));
   assert.equal(await findInstallRoot(dir), null);
@@ -62,7 +70,7 @@ test('downloads a signed launcher ZIP and replaces a portable install', async (t
   const archive = launcherZip('export const NEXT = true;\n');
   const hash = sha256(archive);
   await jsonRequest(`${base}/api/v1/artifacts/${hash}`, { method: 'PUT', headers: { ...admin, 'content-type': 'application/zip' }, body: archive });
-  await jsonRequest(`${base}/api/v1/admin/launcher`, { method: 'POST', headers: { ...admin, 'content-type': 'application/json' }, body: JSON.stringify({ sha256: hash, version: '0.3.1', platform: process.platform, notes: 'test' }) });
+  await jsonRequest(`${base}/api/v1/admin/launcher`, { method: 'POST', headers: { ...admin, 'content-type': 'application/json' }, body: JSON.stringify({ sha256: hash, version: LAUNCHER_VERSION, platform: process.platform, notes: 'test' }) });
 
   const latest = await jsonRequest(`${base}/api/v1/public/launcher/latest?platform=${process.platform}`);
   assert.equal(latest.kind, 'launcher');
@@ -78,6 +86,10 @@ test('downloads a signed launcher ZIP and replaces a portable install', async (t
   const applied = await applyLauncherUpdate({ baseUrl: base, checked, deferRestart: true });
   assert.equal(applied.applied, true);
   assert.match(await readFile(path.join(installRoot, 'apps', 'launcher', 'src', 'cli.js'), 'utf8'), /NEXT = true/);
+  const current = await checkLauncherUpdate({ baseUrl: base, installRoot });
+  assert.equal(current.currentVersion, JSON.parse(await readFile(new URL('../../../package.json', import.meta.url))).version);
+  assert.equal(current.update, false);
+  assert.equal(current.reason, 'current');
 });
 
 test('rejects a tampered launcher manifest', async (t) => {

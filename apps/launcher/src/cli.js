@@ -13,6 +13,7 @@ function args(argv) {
     const value = argv[index];
     if (value === '--force') parsed.force = true;
     else if (value === '--no-launch') parsed.noLaunch = true;
+    else if (value === '--no-relaunch') parsed.noRelaunch = true;
     else if (value === '--skip-self-update') parsed.skipSelfUpdate = true;
     else if (value.startsWith('--')) parsed[value.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = argv[++index];
     else parsed._.push(value);
@@ -60,6 +61,7 @@ async function saveFavorite(env, server) {
 
 const options = args(process.argv.slice(2));
 const command = options._[0] || 'join';
+const relaunchArgs = options.noRelaunch ? null : [...process.argv.slice(2), '--skip-self-update'];
 
 try {
   const env = await discoverEnvironment({ steamPath: options.steamPath, gameDir: options.gameDir });
@@ -69,6 +71,10 @@ try {
   }
   if (command === 'update') {
     if (!options.baseUrl) throw new Error('update requires --base-url');
+    if (options.skipSelfUpdate) {
+      console.log(JSON.stringify({ ok: true, update: false, version: LAUNCHER_VERSION, reason: 'skipped' }, null, 2));
+      process.exit(0);
+    }
     const checked = await checkLauncherUpdate({ baseUrl: options.baseUrl, explicitPublicKey: options.publicKey });
     if (!checked.update) {
       console.log(JSON.stringify({ ok: true, update: false, version: checked.currentVersion, remoteVersion: checked.remoteVersion || null, reason: checked.reason }, null, 2));
@@ -82,10 +88,9 @@ try {
       baseUrl: options.baseUrl,
       explicitPublicKey: options.publicKey,
       checked,
-      relaunchArgs: options.noRelaunch ? null : ['update', '--base-url', options.baseUrl, '--skip-self-update']
+      relaunchArgs
     });
     console.log(JSON.stringify({ ok: true, update: true, applied: applied.applied, restarting: Boolean(applied.restarting), version: checked.currentVersion, remoteVersion: checked.remoteVersion }, null, 2));
-    if (applied.restarting) process.exit(0);
     process.exit(0);
   }
   if (command === 'servers') {
@@ -100,7 +105,7 @@ try {
   const address = options.serverAddress || options.address;
   const baseUrl = options.baseUrl;
   if (!baseUrl || (!options.packId && !address) || !env.modsDir) {
-    console.error('Usage: node apps/launcher/src/cli.js <discover|plan|join|update|servers> --base-url URL (--pack-id ID | --address host:port | --address srv_...) [--public-key KEY] [--no-launch] [--skip-self-update]');
+    console.error('Usage: node apps/launcher/src/cli.js <discover|plan|join|update|servers> --base-url URL (--pack-id ID | --address host:port | --address srv_...) [--public-key KEY] [--no-launch] [--no-relaunch] [--skip-self-update]');
     process.exit(2);
   }
   if (!options.skipSelfUpdate) {
@@ -111,7 +116,7 @@ try {
           baseUrl,
           explicitPublicKey: options.publicKey,
           checked,
-          relaunchArgs: process.argv.slice(2)
+          relaunchArgs
         });
         if (applied.restarting) process.exit(0);
       } else if (checked.update) {

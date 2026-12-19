@@ -2,11 +2,11 @@
 
 [简体中文文档](README.zh.md) · English · [MIT License](LICENSE)
 
-**Hordepin** is a 7 Days to Die mod distribution and sync platform: hosts publish signed ModPacks, and players automatically download the same mods when they join. The name is *horde* (the game’s signature night) plus *pin* (pinned platform keys and a join handshake that locks clients to the server’s pack).
+**Hordepin** is a 7 Days to Die mod distribution and sync platform. Hosts publish signed ModPacks. Players can sync before launch or use the client plugin when connecting. Each side installs its own mods plus the shared ones. The name combines *horde* with *pin* (pinned platform keys and the server’s required pack).
 
 Plugin folders and assemblies stay `ModPlatform*` so existing installs keep working.
 
-Client and server target: 7DTD `V 3.5.0` (Steam Build `27246757`). See [`project-versions.json`](project-versions.json).
+Client and server target: 7DTD `V 3.5.0` (Steam Build `27246757`). **Live validation is pending** for the Windows client, Windows dedicated server, Windows listen server and Linux dedicated server. All four `validated` flags in [`project-versions.json`](project-versions.json) are `false`.
 
 ## Start here
 
@@ -20,7 +20,7 @@ Client and server target: 7DTD `V 3.5.0` (Steam Build `27246757`). See [`project
 ## Included
 
 - Browser-based administration page (`apps/web` Vue SPA, with `/legacy` fallback).
-- Invitation-only registration, password login, roles and revocable sessions.
+- User registration, role invitations, password login and revocable sessions.
 - Immutable artifact upload and SHA-256 addressing.
 - Mod and ModPack metadata management.
 - Ed25519 signed release manifests.
@@ -46,7 +46,7 @@ $env:PUBLIC_BASE_URL = "http://localhost:8080"
 npm run start:ui
 ```
 
-`start:ui` builds the Vue app, starts the API, and opens `http://127.0.0.1:8080`. The API serves `apps/web/dist` itself, so a separate Vite process is not required. `npm start` does the same once `dist` already exists. `/legacy` keeps the embedded page.
+`start:ui` builds the Vue app, starts the API, and opens `http://127.0.0.1:8080`. The API serves `apps/web/dist` itself; `npm start` reuses an existing build. The SPA is moving to on-demand view loading with translations bundled at build time. Rebuild after translation changes. `/legacy` keeps the embedded page.
 
 Frontend-only development (Vite proxies `/api` to port 8080):
 
@@ -57,22 +57,22 @@ npm run dev:web
 
 ### Run with Docker
 
-Copy `.env.example` to `.env`, change `ADMIN_TOKEN` and `PUBLIC_BASE_URL`, then:
+Copy `.env.example` to `.env`, set `ADMIN_TOKEN` and `PUBLIC_BASE_URL`, and review the proxy, HTTPS and CDN settings for your environment. The default production mode requires `SIGNING_PRIVATE_KEY` or a configured `SIGNING_SERVICE_URL`. Then run:
 
 ```powershell
 docker compose up --build -d
 ```
 
-The named Docker volume stores metadata, artifacts and the development signing key. Back it up before upgrades.
+Back up the data volume and any external database, object store and signing keys before upgrades.
 
 Players and hosts: [USER.md](docs/USER.md), or `/guide` and `/about`. Plugin ZIPs: [GitHub Releases](https://github.com/lyretain/7d2d-mod-platform/releases).
 
 ## Client synchronization
 
-By pack ID:
+By pack ID, specify `--side client` to exclude server-only mods (without a side, pack ID alone selects all mods):
 
 ```powershell
-node apps/updater/src/cli.js --base-url https://mods.aic.la --pack-id production-pack --mods-dir "$env:APPDATA\7DaysToDie\Mods"
+node apps/updater/src/cli.js --base-url https://mods.aic.la --pack-id production-pack --side client --mods-dir "$env:APPDATA\7DaysToDie\Mods"
 ```
 
 By registered game-server address:
@@ -81,9 +81,11 @@ By registered game-server address:
 node apps/updater/src/cli.js --base-url https://mods.aic.la --server-address game.example.com:26900 --mods-dir "$env:APPDATA\7DaysToDie\Mods"
 ```
 
-On first use the updater pins the platform public key. A later key change fails closed. For managed deployments, pass the expected base64 SPKI key using `--public-key`.
+By default the Node updater saves the platform key ring on first use and stops if a later response has no recognized key ID. For managed deployments, pass the expected base64 SPKI key using `--public-key`.
 
-Player launcher (discover install, show the plan, sync, start, reconnect):
+The updater checks cached archives, repairs missing roots and stages changes before replacing managed directories. An overlay-only change replaces just the affected slots. The next run rolls back interrupted swaps unless `state.json` already records the transaction as committed.
+
+Player launcher (discover install, show the plan, sync and start with the server address):
 
 ```powershell
 npm run launcher -- join --base-url https://mods.aic.la --address game.example.com:26900
@@ -95,7 +97,7 @@ Build a portable folder that includes `node.exe` and `ModPlatformLauncher.exe`. 
 .\deploy\build-launcher.ps1
 ```
 
-Publish that ZIP from the admin Ops page. The portable launcher checks `GET /api/v1/public/launcher/latest` before pack sync and only replaces itself after Ed25519 and SHA-256 verification.
+The portable launcher checks `GET /api/v1/public/launcher/latest` before pack sync. It verifies the Ed25519 signature, ZIP size and SHA-256, package layout and version before applying an update. By default it relaunches with the original arguments and `--skip-self-update`. This does not Authenticode-sign the EXE.
 
 ## Crash guardian
 
@@ -105,27 +107,21 @@ Copy `deploy/guardian.config.example.json`, adjust the game command and log path
 node apps/agent/src/guardian.js --config deploy/guardian.config.json
 ```
 
-The guardian reports normal sessions and abnormal exits. It only includes a bounded tail of the configured log; the API applies another redaction pass.
+The guardian reports normal sessions and abnormal exits. It only includes a bounded tail of the configured log; the API applies another redaction pass. The example enables pre-start sync and refuses to start if it fails. Last-good fallback requires explicit opt-in, a configured pack ID, a verified cached manifest, matching installed state and no unfinished transaction. The default restart policy is `never`; `on-failure` retries failures, not clean exits.
 
 ## 7DTD plugins
 
-The plugin projects require the exact target game's managed assemblies. The build script uses a modern .NET SDK when available and falls back to the Windows C# compiler:
+Use the target game's `Managed` assemblies and the .NET 8 SDK. The build checks plugin identity against project metadata without rewriting source:
 
 ```powershell
 .\deploy\build-plugins.ps1 -GameManagedDir "C:\7DTD\7DaysToDie_Data\Managed"
 ```
 
-On the development machine, both plugins were successfully compiled against 7DTD `V 3.0.1 (b4)` / Steam build `24117861` using:
+From `artifacts/plugins/`, copy the entire `ModPlatformClient` or `ModPlatformServer` directory into the corresponding `Mods` folder, including the shared DLL, Bouncy Castle DLL and license. Configure the platform URL and keep the server token on the dedicated server only. See [Plugin setup](docs/PLUGIN.md).
 
-```powershell
-.\deploy\build-plugins.ps1 -GameManagedDir "G:\SteamLibrary\steamapps\common\7 Days To Die\7DaysToDie_Data\Managed"
-```
+Both plugins verify signed manifests and archive hashes before installation. A locked replacement leaves the previous installation in place. The dedicated server blocks new joins while files are pending or a restart is required; a cached assignment alone cannot open the server at startup. With `AutoRestart=true`, the server plugin can request exit once per process after a restart-required update commits. An external manager must start it again.
 
-Copy each built DLL, its `ModInfo.xml`, `ModPlatform.Shared.dll`, and the renamed example configuration into the matching `Mods/ModPlatformServer` or `Mods/ModPlatformClient` directory.
-
-Bumping the plugin version on `main` runs CI and can publish a GitHub Release. Secrets: [DEPLOYMENT.md](docs/DEPLOYMENT.md) section 4.
-
-The client plugin targets 7DTD `V 3.5.0`; the server plugin targets `V 3.5.0` / Steam Build `27246757`. They poll assignments, send diagnostics, and run handshake protocol v1 over the platform HTTP API so unsynced clients are rejected before world entry without registering a custom NetPackage. The compatibility layer treats `3.5.0` and a possible dedicated `3.50.0` string as the same game build, and still maps the previous `3.4.0` / `3.40.0` pair, the `3.3.0` / `3.30.0` pair, the `3.2.0` / `3.20.0` pair, and the `3.1.0` / `3.10.14` pair. Launcher preflight is still required to install files before the game loads DLLs.
+With auto-sync on, the client waits for sync and any required restart before sending its [HTTP v1 handshake](docs/PROTOCOL.md). The server claims the hello once and checks it against its assignment. Only shared mods and their overlays count toward the fingerprint: `""` means no shared artifacts; lists over 4096 characters use a `sha256:` digest of the full list. This compares installation records, not every live file. For DLL mods, sync before launch when possible; a running game needs a restart to load new DLLs.
 
 ## Test
 
@@ -133,13 +129,19 @@ The client plugin targets 7DTD `V 3.5.0`; the server plugin targets `V 3.5.0` / 
 npm --prefix apps/web ci
 npm run check
 npm run build:web
+npm --prefix apps/web run typecheck
+npm --prefix apps/web exec -- playwright install chromium
+npm --prefix apps/web run test:e2e
+dotnet run --project plugins/tests/PackSync.Tests.csproj -c Release
 ```
 
-The tests cover signed release publication, tamper rejection, diagnostic redaction and aggregation, full updater installation, ZIP integrity checks, traversal rejection and case-insensitive duplicate rejection.
+CI checks metadata, runs Node tests, builds and type-checks Vue, and runs Chromium smoke tests against the built SPA served by the local API with a temporary database. Windows users with Edge can set `$env:PLAYWRIGHT_CHANNEL = 'msedge'` instead of installing Chromium. Standalone plugin and portable launcher tests run on Windows. These tests do not launch the game.
+
+CI checks the whole push or PR for changes to plugins, project metadata, plugin build/reference scripts or the workflow. Relevant changes trigger a Windows build and package checks against game references even without a version bump. Fork PRs skip this private-reference job. Publishing requires successful checks and a plugin version change on `main` or a manual dispatch. It reuses verified plugin artifacts; GitHub Releases are limited to `main`. See [Deployment](docs/DEPLOYMENT.md).
 
 ## Production status
 
-This is a working self-hosted community platform, not a public multi-tenant Mod marketplace. Windows client and dedicated-server integration is validated. Public production still requires Authenticode signing for the launcher, listen-server and Linux dedicated-server validation, PostgreSQL/browser/load-test gates, and operator drills for backup, rollback, revocation, and emergency distribution stops. See [Production TODO](docs/PRODUCTION-TODO.md).
+This is a self-hosted community platform. A successful build or protocol test does not establish live world-entry behavior on this build. Besides the four live tests above, public production still needs launcher Authenticode signing, PostgreSQL/browser/load-test gates and operator drills for restore, rollback, revocation and emergency distribution stops. See [Production TODO](docs/PRODUCTION-TODO.md).
 
 ## Credits
 
@@ -149,6 +151,7 @@ This repository is original application code. It depends on or was visually info
 |---|---|---|
 | [7 Days to Die](https://7daystodie.com/) (The Fun Pimps) | Target game; plugin compile references | Proprietary. Not included in this repo. |
 | [Unity](https://unity.com/) | Game engine assemblies used to compile plugins | Proprietary. `Private=false`; not copied into git. |
+| [Bouncy Castle](https://www.bouncycastle.org/) | Ed25519 verification in both plugins | MIT; license included in each plugin package |
 | [Node.js](https://nodejs.org/) | API, updater, launcher, guardian runtime | MIT |
 | [Vue 3](https://vuejs.org/) / [Vue Router](https://router.vuejs.org/) | Admin SPA | MIT |
 | [Vite](https://vite.dev/) | Frontend build | MIT |

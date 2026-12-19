@@ -9,7 +9,7 @@ $projectVersions = Get-Content -LiteralPath (Join-Path $root "project-versions.j
 if (-not $SteamBuildId) { $SteamBuildId = [string]$projectVersions.steamBuildId }
 if (-not $OutDir) { $OutDir = Join-Path $root ".ci\7dtd-managed" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$needed = @("Assembly-CSharp.dll", "LogLibrary.dll", "UnityEngine.CoreModule.dll")
+$needed = @("Assembly-CSharp.dll", "LogLibrary.dll", "UnityEngine.CoreModule.dll", "Newtonsoft.Json.dll")
 
 function Test-GameManagedDll([string]$managed, [string]$name) {
   if ([string]::IsNullOrWhiteSpace($managed)) { return $false }
@@ -30,6 +30,8 @@ function Find-ManagedDir([string]$searchRoot) {
 function Copy-ManagedRefs([string]$managed, [string]$sourceLabel) {
   foreach ($name in $needed) {
     if (-not (Test-GameManagedDll $managed $name)) { throw "Missing $name in $managed" }
+  }
+  foreach ($name in $needed) {
     Copy-Item ([System.IO.Path]::Combine($managed, $name)) -Destination (Join-Path $OutDir $name) -Force
   }
   Write-Host "Copied game references from $sourceLabel ($managed)"
@@ -119,7 +121,7 @@ if (-not $foundDir) {
   throw @"
 SteamCMD finished but Assembly-CSharp.dll was not found under $gameRoot.
 Anonymous install of app $AppId failed (often 'Missing configuration' on the first SteamCMD self-update).
-Zip Assembly-CSharp.dll, LogLibrary.dll, and UnityEngine.CoreModule.dll from 7DaysToDie_Data\Managed, host the zip, and set repository secret GAME_MANAGED_URL.
+Zip $($needed -join ', ') from 7DaysToDie_Data\Managed, host the zip, and set repository secret GAME_MANAGED_URL.
 "@
 }
 

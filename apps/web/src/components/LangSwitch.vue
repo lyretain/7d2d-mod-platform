@@ -7,7 +7,7 @@ const lang = computed(() => i18n.lang || currentLang());
 
 <template>
   <div class="inline-flex overflow-hidden rounded-lg border border-gray-200 dark:border-gray-800">
-    <button type="button" class="px-2.5 py-1.5 text-theme-xs font-semibold" :class="lang === 'zh' ? 'bg-brand-500/15 text-brand-500' : 'text-gray-500 dark:text-gray-400'" @click="setLang('zh')">{{ t('langZh') }}</button>
-    <button type="button" class="px-2.5 py-1.5 text-theme-xs font-semibold" :class="lang === 'en' ? 'bg-brand-500/15 text-brand-500' : 'text-gray-500 dark:text-gray-400'" @click="setLang('en')">{{ t('langEn') }}</button>
+    <button type="button" lang="zh-CN" :aria-pressed="lang === 'zh'" class="min-h-11 min-w-11 px-2 text-xs font-semibold" :class="lang === 'zh' ? 'bg-brand-500/15 text-brand-500' : 'text-gray-400'" @click="setLang('zh')">{{ t('langZh') }}</button>
+    <button type="button" lang="en" :aria-pressed="lang === 'en'" class="min-h-11 min-w-11 px-2 text-xs font-semibold" :class="lang === 'en' ? 'bg-brand-500/15 text-brand-500' : 'text-gray-400'" @click="setLang('en')">{{ t('langEn') }}</button>
   </div>
 </template>

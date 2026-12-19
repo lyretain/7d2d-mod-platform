@@ -35,6 +35,7 @@ E:\Project\artifacts\plugins\ModPlatformServer
 
 - 插件 DLL
 - `ModPlatform.Shared.dll`
+- `BouncyCastle.Cryptography.dll` 及原作者的 MIT 许可证 `BouncyCastle.Cryptography.LICENSE.md`
 - `ModInfo.xml`
 - 对应配置文件
 
@@ -58,7 +59,9 @@ E:\Project\artifacts\plugins\ModPlatformServer
 
 ## 三、重新编译
 
-构建脚本会优先使用现代 .NET SDK；如果没有 SDK，则使用 Windows 自带的 C# 编译器。
+优先使用 .NET SDK 8 或更高版本。脚本核对 `PluginIdentity.cs` 与 `project-versions.json` 及命令行参数，若不一致就停止，不会重写源码。`-OutDir` 可指定独立的打包目录，勿指向游戏 `Mods`。中间产物使用临时目录。
+
+SDK 模式需游戏的 `Assembly-CSharp.dll`、`LogLibrary.dll`、`UnityEngine.CoreModule.dll` 和 `Newtonsoft.Json.dll`（游戏提供，不随插件分发）。`deploy/fetch-game-managed.ps1` 的缓存和 `GAME_MANAGED_URL` 压缩包均需这四个文件。首次构建会从 NuGet 还原 Bouncy Castle，并将其 `netstandard2.0` DLL 和 MIT 许可证一起复制到两端。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
@@ -75,6 +78,17 @@ E:\Project\artifacts\plugins
 ```
 
 每次七日杀更新后都应使用新版本的 `Assembly-CSharp.dll` 重新编译并测试。
+
+备用 `-CscPath` 接受现代 Roslyn `csc.exe` 或可由 `dotnet exec` 运行的 `csc.dll`。需完整游戏 `Managed` 和已还原的 NuGet 包（`NUGET_PACKAGES` 或用户 `.nuget/packages`）。系统自带的旧版 Framework 编译器不支持当前 C# 语法。
+
+从仓库根目录隔离构建和测试（安装 .NET 8 运行时及 Node.js 22）。测试直接加载打包的共享库和验签库，仅使用临时文件和回环服务，不启动游戏。
+
+```powershell
+$t = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
+$managed = "G:\SteamLibrary\steamapps\common\7 Days To Die\7DaysToDie_Data\Managed"
+.\deploy\build-plugins.ps1 -GameManagedDir $managed -OutDir "$t\plugins"
+dotnet run --project plugins/tests/PackSync.Tests.csproj --artifacts-path "$t\tests" "-p:GameManagedDir=$managed" "-p:PluginPackageDir=$t\plugins"
+```
 
 `main` 上只有插件版本号变化时，GitHub Actions 才会做这次编译、打出插件 ZIP，并可以登记为管理平台上的 `mod-platform-client` / `mod-platform-server`。见 [DEPLOYMENT.zh.md](DEPLOYMENT.zh.md) 第四节。
 
@@ -102,10 +116,10 @@ E:\Project\artifacts\plugins
 服务端插件会定期：
 
 - 从后台获取当前 ModPack；
-- 按 manifest 自动下载、校验 SHA-256 并安装**服务端与两端**模组到同级 `Mods`（`AutoSync` 默认开启）；已存在的同名目录会被认领并按 Pack 更新，不会再因「unmanaged」失败；
+- 验证清单的 Ed25519 签名和有效期，校验 ZIP 的 SHA-256，再安装**服务端与两端**模组到同级 `Mods`（`AutoSync` 默认开启）。未受管同名目录会阻止安装，请先备份并移出 `Mods`；
 - Pack 发布新版本后，下次刷新会增量更新；
 - 更新本地 `current-assignment.json` 并上报 `sync-status`；
-- 含 DLL 或首次安装后要求重启；只更新内容 overlay 时不踢人。`AutoRestart=true` 时，在必须重启的下载完成后退出进程。
+- 已提交的 DLL 或标记需重启的更新会阻止玩家进服。`AutoRestart=true` 时每个进程最多请求退出一次，须由外部管理器拉起。单独变更附加内容时只替换对应槽位；
 - 在刷新失败时上报诊断信息。
 
 ## 五、客户端配置
@@ -132,6 +146,12 @@ E:\Project\artifacts\plugins
 
 插件自身以及包含 Harmony/DLL 的 Mod 通常需要关闭 EAC。带 DLL 的 Mod 必须在游戏启动前完成安装；在游戏运行期间下载 DLL 后，应退出并重新启动游戏。
 
+服务端启动后需要从平台取得有效分配并与本地状态匹配，旧 `current-assignment.json` 不能单独开放进服。若目录被占用，`sync_pending` 表示已回滚，旧版状态保留，服务端拒绝新玩家并在后续轮询中重试，不自动退出。若一直占用，请停服并解除占用，必要时用外部更新器离线安装。启动时会重新验签并检查缓存，以恢复同一端的待处理安装；若这时才替换 DLL，还需再启动一次。
+
+`Mods/.modplatform` 保存状态、缓存、公钥、事务日志和备份。仅存在旧 `ModPlatformServer/.modplatform` 时自动迁移；若两个目录并存，则停止同步。请先停服并备份两份目录，根据当前实际安装核对 `state.json`、公钥和待恢复事务，保留匹配的一份在 `Mods/.modplatform`，不要直接覆盖或混合。备份可能含服务端令牌，不要公开。
+
+首次同步通过 HTTPS 或回环地址信任公钥；非本机 HTTP 需要预装可信公钥。插件固定 `plugin-trusted-key.json`，也会检查外部更新器的 `trusted-key.json`。轮换时须通过可信渠道核实新公钥和 `keyId` 后由管理员更新信任文件。离线恢复无法获知最新撤销情况。
+
 ## 七、验证插件加载
 
 启动游戏或专用服务器后，在日志中查找：
@@ -144,14 +164,14 @@ E:\Project\artifacts\plugins
 服务端成功获取分配后还会记录：
 
 ```text
-[ModPlatform] Active pack <packId> v<version>
+[ModPlatform] Assigned pack <packId> v<version> accepting=True
 ```
 
 如果没有这些日志，检查：
 
 - 文件夹是否直接位于 `Mods` 下；
 - `ModInfo.xml` 是否存在；
-- 主插件 DLL 和 `ModPlatform.Shared.dll` 是否同时存在；
+- 主插件 DLL、`ModPlatform.Shared.dll` 与 `BouncyCastle.Cryptography.dll` 是否同时存在；
 - 是否使用了对应游戏版本编译的 DLL；
 - EAC 是否关闭；
 - 配置文件名称是否正确。
@@ -166,7 +186,7 @@ E:\Project\artifacts\plugins
 - 服务端每 60 秒拉取 assignment，只安装**服务端与两端**模组；内容 overlay 可热更，含 DLL 仍需重启。
 - 登记 Mod 时可指定 `installSide`：`both`（默认）、`server`、`client`。握手指纹只包含 `both`。
 - 服务端按玩家 Steam/EOS/名称认领该握手，并在 `PlayerLogin` / `PlayerSpawning` 拒绝未同步、版本不符或超时的玩家，踢出原因包含启动器地址。等待下限 120 秒（正在同步时 180 秒），避免大体积 overlay 还没下完就被旧的 15 秒超时踢掉。
-- 同步时会认领 Pack 已声明且已存在的同名目录；服务端缓存写在 `ModPlatformServer/.modplatform`。
+- 官方插件自更新只接受对应的插件 ID 和目录；已有的引导插件须包含 `ModInfo.xml` 和对应 DLL。更新保留 `client.config.json`、`server.config.json` 及服务端缓存分配。
 
 客户端和服务端插件建议一起升级到 `0.2.14`。按安装端自动更新后，专用服只装服务端与两端模组，玩家只装客户端与两端模组；旧插件仍会全装。握手指纹不再计入仅服务端/仅客户端制品，混装 Pack 需要这对插件。Pack 里的官方 `mod-platform-client` / `mod-platform-server` 可以更新对应插件目录。
 

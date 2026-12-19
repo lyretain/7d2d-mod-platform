@@ -17,8 +17,7 @@ public sealed class ModPlatformServerPlugin : IModApi
     static CancellationTokenSource lifetime;
     static HandshakePolicy policy;
     static bool acceptingPlayers;
-    static bool pendingRestart;
-    static bool packReady;
+    static ServerSyncReadiness readiness;
     static string acceptBlockReason;
     static string modsDirectory;
     static readonly Dictionary<int, ClientHandshake> clients = new Dictionary<int, ClientHandshake>();
@@ -30,8 +29,8 @@ public sealed class ModPlatformServerPlugin : IModApi
         try
         {
             var mods = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Mods");
-            PackSync.ApplyPending(mods);
-            try { PackSync.ApplyPending(Path.Combine(GameIO.GetUserGameDataDir(), "Mods")); } catch { }
+            PackSync.ApplyPending(mods, "server");
+            try { PackSync.ApplyPending(Path.Combine(GameIO.GetUserGameDataDir(), "Mods"), "server"); } catch { }
         }
         catch { }
     }
@@ -50,7 +49,8 @@ public sealed class ModPlatformServerPlugin : IModApi
         }
         using (var stream = File.OpenRead(configFile)) config = (ServerConfig)new DataContractJsonSerializer(typeof(ServerConfig)).ReadObject(stream);
         modsDirectory = PackSync.ModsDirectory(modDirectory, config.ModsDir);
-        PackSync.ApplyPending(modsDirectory);
+        PackSync.ApplyPending(modsDirectory, "server");
+        readiness = new ServerSyncReadiness(PackSync.HasPending(modsDirectory), PackSync.RequiresRestartAfterRecovery(modsDirectory));
         platform = new PlatformClient(config.BaseUrl);
         lifetime = new CancellationTokenSource();
         LoadCachedAssignment(modDirectory);
@@ -94,7 +94,7 @@ public sealed class ModPlatformServerPlugin : IModApi
             else if (!acceptingPlayers)
             {
                 reason = HandshakeReasons.Syncing;
-                message = DenyMessage(reason, pendingRestart
+                message = DenyMessage(reason, readiness.RestartRequired
                     ? "Dedicated server must restart to load the new pack. Wait for it to come back, then reconnect."
                     : "Server is still installing the ModPack. Wait until sync finishes, then reconnect.");
                 Log.Warning("[ModPlatform] Reject " + (data.ClientInfo == null ? "?" : data.ClientInfo.playerName) + " " + reason + " " + (string.IsNullOrEmpty(acceptBlockReason) ? "accepting=False" : acceptBlockReason));
@@ -130,7 +130,17 @@ public sealed class ModPlatformServerPlugin : IModApi
     {
         if (data.ClientInfo == null || IsLocalHost(data.ClientInfo)) return;
         ClientHandshake state;
-        lock (gate) clients.TryGetValue(Key(data.ClientInfo), out state);
+        bool blocked;
+        lock (gate)
+        {
+            blocked = !acceptingPlayers;
+            clients.TryGetValue(Key(data.ClientInfo), out state);
+        }
+        if (blocked)
+        {
+            Kick(data.ClientInfo, HandshakeReasons.Syncing, DenyMessage(HandshakeReasons.Syncing, "Server pack is not ready. Reconnect after synchronization."));
+            return;
+        }
         if (state != null && state.Verified) return;
         if (ShouldWaitForHandshake(state)) return;
         var reason = state == null ? HandshakeReasons.MissingPlugin : state.Reason;
@@ -184,6 +194,7 @@ public sealed class ModPlatformServerPlugin : IModApi
         var key = Key(client);
         lock (gate)
         {
+            if (!acceptingPlayers) return;
             if (clients.TryGetValue(key, out var state) && state.Verified) return;
             if (!claiming.Add(key)) return;
         }
@@ -261,7 +272,8 @@ public sealed class ModPlatformServerPlugin : IModApi
                 return Deny(HandshakeReasons.PackMismatch, "Client ModPack " + hello.PackId + " does not match required " + current.PackId + ".");
             return new Decision { Ok = false, Reason = HandshakeReasons.Syncing, Message = DenyMessage(HandshakeReasons.Syncing, "Client is still downloading the ModPack.") };
         }
-        if (string.IsNullOrEmpty(current.PackId) || current.PackVersion == null || string.IsNullOrEmpty(current.ArtifactFingerprint)) return Deny(HandshakeReasons.Revoked, "The assigned release is missing or revoked.");
+        var expected = HandshakeFingerprint.Normalize(current.ArtifactFingerprint);
+        if (string.IsNullOrEmpty(current.PackId) || current.PackVersion.GetValueOrDefault() < 1 || expected == null) return Deny(HandshakeReasons.Revoked, "The assigned release is missing or revoked.");
         var liveVersion = DetectGameVersion();
         if (!string.IsNullOrEmpty(hello.GameVersion) && !GameVersions.Compatible(hello.GameVersion, liveVersion) && !GameVersions.Compatible(hello.GameVersion, current.GameVersion))
             return Deny(HandshakeReasons.GameVersion, "Game version " + hello.GameVersion + " does not match server " + liveVersion + " or pack " + current.GameVersion + ".");
@@ -269,7 +281,7 @@ public sealed class ModPlatformServerPlugin : IModApi
             return Deny(HandshakeReasons.PackMismatch, "Client ModPack " + hello.PackId + " v" + hello.PackVersion + " does not match required " + current.PackId + " v" + current.PackVersion + ".");
         if (!string.IsNullOrEmpty(hello.KeyId) && !string.IsNullOrEmpty(current.KeyId) && hello.KeyId != current.KeyId)
             return Deny(HandshakeReasons.PackMismatch, "Signing key does not match the assigned release.");
-        if (hello.ArtifactFingerprint != current.ArtifactFingerprint)
+        if (HandshakeFingerprint.Normalize(hello.ArtifactFingerprint) != expected)
             return Deny(HandshakeReasons.PackMismatch, "Installed Mod hashes do not match the signed manifest. client=" + FingerprintHint(hello.ArtifactFingerprint) + " required=" + FingerprintHint(current.ArtifactFingerprint));
         return new Decision { Ok = true, Reason = HandshakeReasons.Ok, Message = HandshakeReasons.Ok };
     }
@@ -291,6 +303,7 @@ public sealed class ModPlatformServerPlugin : IModApi
     static string FingerprintHint(string value)
     {
         if (string.IsNullOrEmpty(value)) return "(empty)";
+        if (value.StartsWith("sha256:", StringComparison.Ordinal) && value.Length == 71) return value.Substring(0, 24) + "...";
         var count = 1;
         for (var i = 0; i < value.Length; i++) if (value[i] == ',') count += 1;
         var prefix = value.Length <= 24 ? value : value.Substring(0, 24) + "...";
@@ -322,14 +335,16 @@ public sealed class ModPlatformServerPlugin : IModApi
             try
             {
                 var assignment = await platform.GetAssignmentAsync(config.ServerId, config.ServerToken, token).ConfigureAwait(false);
-                if (LocalPackMatches(assignment)) ApplyAssignment(assignment, directory);
-                if (config.ShouldSync && assignment != null && assignment.Manifest != null)
+                if (!LocalPackMatches(assignment) || assignment.Handshake.DistributionPaused || PackSync.HasPending(modsDirectory))
+                    BlockAdmission("awaiting-pack");
+                if (config.ShouldSync && assignment.Manifest != null && assignment.Handshake?.DistributionPaused != true)
                     await SyncPackAsync(assignment, token).ConfigureAwait(false);
                 ApplyAssignment(assignment, directory);
                 await ReportAddressesAsync(token).ConfigureAwait(false);
             }
             catch (Exception error)
             {
+                BlockAdmission("refresh-failed");
                 Log.Warning("[ModPlatform] Assignment refresh failed: " + error.Message);
                 failure = error;
             }
@@ -341,34 +356,48 @@ public sealed class ModPlatformServerPlugin : IModApi
         }
     }
 
+    static void BlockAdmission(string reason)
+    {
+        lock (gate)
+        {
+            acceptingPlayers = false;
+            acceptBlockReason = reason;
+        }
+    }
+
     static async Task SyncPackAsync(ServerAssignment assignment, CancellationToken token)
     {
-        var status = new ServerSyncStatus { Stage = "sync_start", Ok = true, PackId = assignment.PackId, PackVersion = assignment.Manifest == null ? (int?)null : assignment.Manifest.PackVersion };
+        var status = new ServerSyncStatus { Stage = "sync_start", Ok = true, PackId = assignment.PackId, PackVersion = assignment.Manifest.PackVersion, RequiresRestart = readiness.Blocked || PackSync.HasPending(modsDirectory) };
         try { await platform.SendSyncStatusAsync(config.ServerId, config.ServerToken, status, token).ConfigureAwait(false); } catch { }
         try
         {
             var result = await PackSync.SyncAsync(modsDirectory, config.BaseUrl, assignment.Manifest, token, progress => Log.Out("[ModPlatform] " + progress.ToLogLine()), "server").ConfigureAwait(false);
-            if (result.Changed) Log.Out("[ModPlatform] Pack sync " + assignment.PackId + " v" + assignment.Manifest.PackVersion + " installed=" + result.Installed + " updated=" + result.Updated + " unchanged=" + result.Unchanged);
+            bool exit;
+            lock (gate)
+            {
+                exit = readiness.Observe(result, config.ShouldRestart);
+                if (readiness.Blocked)
+                {
+                    acceptingPlayers = false;
+                    acceptBlockReason = readiness.Pending ? "pending-files" : "restart-required";
+                }
+            }
+            if (result.Pending)
+            {
+                Log.Warning("[ModPlatform] Pack swap deferred. Previous installation retained. Release file locks or update offline; retrying on the next poll.");
+            }
+            else if (result.Changed) Log.Out("[ModPlatform] Pack sync " + assignment.PackId + " v" + assignment.Manifest.PackVersion + " installed=" + result.Installed + " updated=" + result.Updated + " unchanged=" + result.Unchanged);
             else Log.Out("[ModPlatform] Pack sync already current " + assignment.PackId + " v" + assignment.Manifest.PackVersion);
-            if (result.RequiresRestart)
-            {
-                pendingRestart = true;
-                packReady = false;
-                Log.Warning("[ModPlatform] " + (result.Message ?? "Restart the dedicated server to load the new pack."));
-            }
-            else
-            {
-                packReady = true;
-                if (result.Changed) Log.Out("[ModPlatform] Pack files updated without a restart.");
-            }
-            status = new ServerSyncStatus { Stage = "sync_ok", Ok = true, PackId = assignment.PackId, PackVersion = assignment.Manifest.PackVersion, RequiresRestart = pendingRestart, Message = result.Message };
+            if (readiness.RestartRequired) Log.Warning("[ModPlatform] Restart the dedicated server to load committed pack changes.");
+            status = new ServerSyncStatus { Stage = result.Pending ? "sync_pending" : "sync_ok", Ok = !result.Pending, PackId = assignment.PackId, PackVersion = assignment.Manifest.PackVersion, RequiresRestart = readiness.Blocked, Message = result.Message };
             try { await platform.SendSyncStatusAsync(config.ServerId, config.ServerToken, status, token).ConfigureAwait(false); } catch { }
-            if (config.ShouldRestart && pendingRestart) RequestRestart();
+            if (exit) RequestRestart();
         }
         catch (Exception error)
         {
+            BlockAdmission("sync-failed");
             Log.Warning("[ModPlatform] Pack sync failed: " + error.Message);
-            status = new ServerSyncStatus { Stage = "sync_failed", Ok = false, PackId = assignment.PackId, PackVersion = assignment.Manifest == null ? (int?)null : assignment.Manifest.PackVersion, Message = error.Message, RequiresRestart = pendingRestart };
+            status = new ServerSyncStatus { Stage = "sync_failed", Ok = false, PackId = assignment.PackId, PackVersion = assignment.Manifest.PackVersion, Message = error.Message, RequiresRestart = readiness.Blocked || PackSync.HasPending(modsDirectory) };
             try { await platform.SendSyncStatusAsync(config.ServerId, config.ServerToken, status, token).ConfigureAwait(false); } catch { }
             throw;
         }
@@ -388,10 +417,17 @@ public sealed class ModPlatformServerPlugin : IModApi
     {
         if (assignment == null) return;
         var target = Path.Combine(directory, "current-assignment.json");
-        var temporary = target + ".tmp";
-        File.WriteAllText(temporary, PlatformClient.Serialize(assignment));
-        if (File.Exists(target)) File.Delete(target);
-        File.Move(temporary, target);
+        if (!readiness.Pending)
+        {
+            var temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, PlatformClient.Serialize(assignment));
+                if (File.Exists(target)) File.Replace(temporary, target, null);
+                else File.Move(temporary, target);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
         string blocked;
         lock (gate)
         {
@@ -399,7 +435,7 @@ public sealed class ModPlatformServerPlugin : IModApi
             acceptingPlayers = CanAccept(assignment, out blocked);
             acceptBlockReason = blocked;
         }
-        Log.Out("[ModPlatform] Active pack " + assignment.PackId + " v" + (assignment.Manifest == null ? 0 : assignment.Manifest.PackVersion) + " accepting=" + acceptingPlayers + (pendingRestart ? " restartRequired=True" : "") + (acceptingPlayers || string.IsNullOrEmpty(blocked) ? "" : " blocked=" + blocked));
+        Log.Out("[ModPlatform] Assigned pack " + assignment.PackId + " v" + (assignment.Manifest == null ? 0 : assignment.Manifest.PackVersion) + " accepting=" + acceptingPlayers + (acceptingPlayers || string.IsNullOrEmpty(blocked) ? "" : " blocked=" + blocked));
     }
 
     static bool CanAccept(ServerAssignment assignment, out string blocked)
@@ -410,7 +446,12 @@ public sealed class ModPlatformServerPlugin : IModApi
             blocked = "no-assignment";
             return false;
         }
-        if (pendingRestart)
+        if (readiness.Pending || PackSync.HasPending(modsDirectory))
+        {
+            blocked = "pending-files";
+            return false;
+        }
+        if (readiness.RestartRequired)
         {
             blocked = "restart-required";
             return false;
@@ -426,12 +467,11 @@ public sealed class ModPlatformServerPlugin : IModApi
             blocked = "paused";
             return false;
         }
-        if (current.PackVersion == null)
+        if (current.PackVersion.GetValueOrDefault() < 1 || string.IsNullOrEmpty(current.PackId) || current.ArtifactFingerprint == null)
         {
-            blocked = "no-pack-version";
+            blocked = "no-active-release";
             return false;
         }
-        if (packReady) return true;
         if (LocalPackMatches(assignment)) return true;
         var state = LocalState.ReadPackState(modsDirectory);
         if (state == null || string.IsNullOrEmpty(state.PackId)) blocked = "no-local-state";
@@ -441,11 +481,14 @@ public sealed class ModPlatformServerPlugin : IModApi
 
     static bool LocalPackMatches(ServerAssignment assignment)
     {
-        if (assignment == null || assignment.Handshake == null) return false;
+        if (assignment?.Handshake == null || assignment.Manifest == null) return false;
         var current = assignment.Handshake;
         var state = LocalState.ReadPackState(modsDirectory);
         if (state == null || string.IsNullOrEmpty(state.PackId) || current.PackVersion == null) return false;
-        return state.PackId == current.PackId && state.PackVersion == current.PackVersion.Value;
+        return state.PackId == current.PackId && state.PackVersion == current.PackVersion.Value
+            && assignment.Manifest.PackId == current.PackId && assignment.Manifest.PackVersion == current.PackVersion.Value
+            && state.KeyId == current.KeyId
+            && HandshakeFingerprint.Normalize(state.ArtifactFingerprint) == HandshakeFingerprint.Normalize(current.ArtifactFingerprint);
     }
 
     static void LoadCachedAssignment(string directory)
@@ -457,14 +500,15 @@ public sealed class ModPlatformServerPlugin : IModApi
             using (var stream = File.OpenRead(file))
             {
                 var assignment = PlatformClient.Deserialize<ServerAssignment>(stream);
-                string blocked;
+                // A cache is a UI hint, never proof that recovery completed or
+                // that the assignment is still active and signed.
                 lock (gate)
                 {
                     policy = assignment.Handshake;
-                    acceptingPlayers = CanAccept(assignment, out blocked);
-                    acceptBlockReason = blocked;
+                    acceptingPlayers = false;
+                    acceptBlockReason = "awaiting-verified-assignment";
                 }
-                Log.Out("[ModPlatform] Loaded cached assignment " + assignment.PackId + " accepting=" + acceptingPlayers + (acceptingPlayers || string.IsNullOrEmpty(blocked) ? "" : " blocked=" + blocked));
+                Log.Out("[ModPlatform] Loaded cached assignment " + assignment.PackId + "; awaiting verified refresh.");
             }
         }
         catch (Exception error)

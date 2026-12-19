@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import AppFooter from '../components/AppFooter.vue';
+import BrandMark from '../components/BrandMark.vue';
+import OutpostScene from '../components/OutpostScene.vue';
 import GitHubRepoLink from '../components/GitHubRepoLink.vue';
 import LangSwitch from '../components/LangSwitch.vue';
 import { i18n, t } from '../i18n';
@@ -8,35 +9,30 @@ defineProps<{ title: string; lead?: string }>();
 </script>
 
 <template>
-  <div class="relative flex min-h-screen flex-col bg-white dark:bg-gray-900" :data-lang="i18n.lang">
-    <div class="flex flex-1 flex-col lg:flex-row">
-      <div class="hidden flex-1 flex-col justify-center bg-gray-50 px-10 py-12 dark:bg-white/[0.02] lg:flex">
+  <div class="grid min-h-dvh bg-gray-950 lg:grid-cols-2" :data-lang="i18n.lang">
+    <aside class="relative hidden flex-col overflow-hidden bg-[#181e23] lg:flex">
+      <div class="relative z-10 p-[5vw] pb-0">
+        <BrandMark/>
+        <h2 class="mt-[8vh] text-balance text-[clamp(32px,3.2vw,60px)] leading-tight font-semibold tracking-tight">{{ t('gate.headline') }}</h2>
+        <p class="mt-5 max-w-md text-base leading-relaxed text-gray-300">{{ t('gate.description') }}</p>
+      </div>
+      <OutpostScene class="min-h-80 w-full flex-1" />
+    </aside>
+    <div class="flex min-w-0 flex-col gap-8 px-6 py-6 sm:px-10">
+      <header class="flex items-center justify-between gap-3 lg:justify-end">
+        <BrandMark class="lg:hidden"/>
         <LangSwitch />
-        <h1 class="mt-8 text-title-sm font-semibold text-brand-500">{{ t('gate.title') }}</h1>
-        <p class="mt-3 max-w-lg text-gray-500 dark:text-gray-400">{{ t('gate.lead') }}</p>
-        <ul class="mt-8 max-w-lg space-y-3">
-          <li v-for="n in 4" :key="n" class="rounded-xl border border-gray-200 p-4 dark:border-gray-800">
-            <strong class="block text-gray-800 dark:text-white/90">{{ t('gate.f' + n + 't') }}</strong>
-            <span class="text-sm text-gray-500">{{ t('gate.f' + n + 'd') }}</span>
-          </li>
-        </ul>
-        <div class="mt-8 flex flex-wrap items-center gap-x-4 gap-y-2">
-          <a href="/about" class="text-sm text-brand-500">{{ t('nav.about') }}</a>
-          <a href="/guide" class="text-sm text-brand-500">{{ t('gate.guide') }}</a>
-          <GitHubRepoLink class="text-sm" />
-        </div>
-      </div>
-      <div class="flex flex-1 items-center justify-center px-5 py-10">
-        <div class="w-full max-w-md">
-          <div class="mb-6 lg:hidden"><LangSwitch /></div>
-          <h2 class="text-title-sm font-semibold text-gray-800 dark:text-white/90">{{ title }}</h2>
-          <p v-if="lead" class="mt-2 mb-6 text-sm text-gray-500">{{ lead }}</p>
-          <slot />
-        </div>
-      </div>
-    </div>
-    <div class="px-6 pb-6 lg:px-10">
-      <AppFooter />
+      </header>
+      <main class="mx-auto my-auto w-full max-w-[25rem]">
+        <h1 class="text-title-sm font-semibold tracking-tight text-white">{{ title }}</h1>
+        <p v-if="lead" class="mt-2 mb-7 text-sm text-gray-400">{{ lead }}</p>
+        <slot />
+      </main>
+      <footer class="flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-sm text-gray-400">
+        <router-link to="/about" class="hover:text-brand-400">{{ t('about.downloads') }}</router-link>
+        <a :href="`/guide?lang=${i18n.lang}`" class="hover:text-brand-400">{{ t('guide') }}</a>
+        <GitHubRepoLink :labeled="false" />
+      </footer>
     </div>
   </div>
 </template>

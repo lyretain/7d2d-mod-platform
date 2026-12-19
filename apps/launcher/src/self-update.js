@@ -1,12 +1,13 @@
-import { access, copyFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { download, trustPublicKey } from '../../updater/src/installer.js';
 import { verifyManifest } from '../../updater/src/verify.js';
 import { extractZipFile } from '../../updater/src/zip.js';
 import { compareVersions, isNewerVersion, LAUNCHER_VERSION, normalizePlatform } from './version.js';
-import { validateLauncherEntries } from './layout.js';
+import { validateLauncherEntries, validateLauncherVersion } from './layout.js';
 
 const MARKERS = ['ModPlatformLauncher.cmd', 'ModPlatformLauncher.exe'];
 
@@ -64,9 +65,17 @@ function helperSource() {
     '}',
     '(async () => {',
     '  await wait(apply.pid);',
-    '  copy(apply.stageDir, apply.installRoot);',
+    // The Windows EXE wrapper exits just after its Node child releases the files.
+    '  for (let attempt = 0; ; attempt++) {',
+    '    try { copy(apply.stageDir, apply.installRoot); break; }',
+    '    catch (error) {',
+    '      if (attempt >= 10 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;',
+    '      await new Promise(resolve => setTimeout(resolve, 200));',
+    '    }',
+    '  }',
     '  if (apply.relaunch && apply.relaunch[0]) {',
     '    const child = spawn(apply.relaunch[0], apply.relaunch.slice(1), { cwd: apply.installRoot, detached: true, stdio: "ignore" });',
+    '    await require("node:events").once(child, "spawn");',
     '    child.unref();',
     '  }',
     '})().catch((error) => { fs.writeFileSync(path.join(apply.installRoot, ".update", "apply-error.log"), String(error && error.stack || error)); process.exit(1); });',
@@ -74,19 +83,9 @@ function helperSource() {
   ].join('\n');
 }
 
-function relaunchCommand(installRoot, args) {
-  const exe = path.join(installRoot, 'ModPlatformLauncher.exe');
-  const cmd = path.join(installRoot, 'ModPlatformLauncher.cmd');
-  if (process.platform === 'win32') return [existsSyncFallback(exe) ? exe : cmd, ...args];
+export function relaunchCommand(installRoot, args) {
+  // Invoke the bundled runtime directly; .cmd needs a shell and would reparse argv.
   return [path.join(installRoot, 'node.exe'), path.join(installRoot, 'apps', 'launcher', 'src', 'cli.js'), ...args];
-}
-
-function existsSyncFallback(file) {
-  try {
-    return require('node:fs').existsSync(file);
-  } catch {
-    return false;
-  }
 }
 
 export async function fetchLauncherManifest({ baseUrl, platform = process.platform, explicitPublicKey, trustDir }) {
@@ -131,6 +130,12 @@ export async function applyLauncherUpdate(options = {}) {
   await download(manifest.url, zipPath, manifest.sha256, manifest.size, { onProgress: options.onProgress, bandwidth: options.bandwidth });
   const entries = await extractZipFile(zipPath, stageDir);
   validateLauncherEntries(entries);
+  const buildFile = path.join(stageDir, 'launcher-version.json');
+  validateLauncherVersion(
+    await readFile(path.join(stageDir, 'package.json')),
+    await exists(buildFile) ? await readFile(buildFile) : null,
+    manifest.version
+  );
 
   if (options.deferRestart) {
     await copyStageToRoot(stageDir, installRoot);
@@ -143,7 +148,9 @@ export async function applyLauncherUpdate(options = {}) {
   await writeFile(applyFile, JSON.stringify({ pid: process.pid, stageDir, installRoot, relaunch }, null, 2));
   await writeFile(helperFile, helperSource());
   const node = await exists(path.join(stageDir, 'node.exe')) ? path.join(stageDir, 'node.exe') : process.execPath;
-  spawn(node, [helperFile, applyFile], { detached: true, stdio: 'ignore', cwd: stageDir }).unref();
+  const helper = spawn(node, [helperFile, applyFile], { detached: true, stdio: 'ignore', cwd: stageDir });
+  await once(helper, 'spawn');
+  helper.unref();
   return { ...checked, applied: true, restarting: true, installRoot };
 }
 

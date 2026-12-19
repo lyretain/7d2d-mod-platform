@@ -4,13 +4,13 @@ For HTTP integration. Deploy: [LINUX.md](LINUX.md).
 
 [English](API.md) · [简体中文](API.zh.md)
 
-Administrator routes require:
+After setup, use a login session with the required permissions for user and administrator routes:
 
 ```http
-Authorization: Bearer <ADMIN_TOKEN>
+Authorization: Bearer <SESSION_TOKEN>
 ```
 
-Session routes use the login Bearer token instead. Server-token routes use the one-time dedicated-server token.
+`ADMIN_TOKEN` is for bootstrap. Server-token routes use `Authorization: Bearer <ServerToken>`; the server token is shown once when issued and can be reused until rotated.
 
 ## Routes
 
@@ -20,7 +20,7 @@ Session routes use the login Bearer token instead. Server-token routes use the o
 | GET | `/health/live` | Public | Liveness |
 | GET | `/health/ready` | Public | Readiness (database, object store, signing) |
 | GET | `/status` | Public | Maintenance banner, pause flag, and whether setup finished |
-| POST | `/api/v1/setup` | Bootstrap token | Create the first community admin |
+| POST | `/api/v1/setup` | Bootstrap token | Create the first superadmin |
 | GET | `/metrics` | Signed-in | Volume, latency, login failures, crash rate |
 | GET | `/api/v1/public-key` | Public | Ed25519 public key and key ring |
 | POST | `/api/v1/auth/register` | Public | Register; a community/developer invite upgrades the role |
@@ -45,7 +45,7 @@ Session routes use the login Bearer token instead. Server-token routes use the o
 | GET | `/api/v1/reviews` | Signed-in | Upload review queue |
 | POST | `/api/v1/reviews/{sha256}` | Admin | Review and confirm license |
 | POST | `/api/v1/bans` | Admin | Ban a file hash |
-| GET | `/api/v1/diagnostics/matrix` | Signed-in | Compatibility matrix and crash-rate breaker |
+| GET | `/api/v1/diagnostics/matrix` | Signed-in | Compatibility matrix, crash-rate alert and manual pause status |
 | POST | `/api/v1/diagnostics/fingerprints/{id}/dismiss` | Admin | Dismiss a false positive |
 | DELETE | `/api/v1/diagnostics` | Signed-in | Delete diagnostic data |
 | POST | `/api/v1/admin/gc` | Admin | Collect unreferenced objects and expired diagnostics |
@@ -77,7 +77,7 @@ Session routes use the login Bearer token instead. Server-token routes use the o
 | DELETE | `/api/v1/contents/{id}` | Author or developer | Remove a content entry |
 | POST | `/api/v1/packs` | Admin | Create or update a ModPack draft |
 | POST | `/api/v1/packs/{id}/releases` | Admin | Publish a signed release |
-| POST | `/api/v1/servers` | Signed-in | Register a game server; regular users must set a public address |
+| POST | `/api/v1/servers` | Signed-in | Register a game server; public addresses are optional |
 | GET | `/api/v1/admin/state` | Admin | Inspect state; server token hashes are stripped |
 | GET | `/api/v1/packs/{id}/releases` | Signed-in | List releases; flags that rollback may affect saves |
 | POST | `/api/v1/packs/{id}/releases/{releaseId}/revoke` | Admin | Revoke a release |
@@ -89,6 +89,7 @@ Session routes use the login Bearer token instead. Server-token routes use the o
 | POST | `/api/v1/admin/distribution` | Superadmin / community | Emergency pause or resume (platform-wide) |
 | GET | `/api/v1/admin/audit` | Signed-in | Audit log of mutating operations; optional `?action=` `?actor=` `?from=` `?to=` `?limit=` |
 | POST | `/api/v1/servers/{id}/sync-status` | Server token | Dedicated-server sync heartbeat |
+| PUT | `/api/v1/servers/{id}/addresses` | Server token | Merge reported listen addresses |
 | GET | `/api/v1/diagnostics/summary` | Signed-in | Aggregated fingerprints |
 | GET | `/api/v1/public/packs/{id}/latest` | Public | Latest signed manifest |
 | GET | `/api/v1/public/launcher/latest?platform=win32` | Public | Signed launcher self-update manifest |
@@ -115,7 +116,7 @@ While no user exists, `GET /status` has `initialized: false` and `/` only offers
 }
 ```
 
-`POST /api/v1/setup` works once. The first account is an admin and the bootstrap token is disabled afterwards.
+`POST /api/v1/setup` works once. The first account is a superadmin and the bootstrap token is disabled afterwards by default.
 
 ## Invite, register, sign in
 
@@ -123,7 +124,7 @@ Create an invite:
 
 ```json
 {
-  "role": "admin",
+  "role": "developer",
   "maxUses": 1,
   "expiresInHours": 168
 }
@@ -167,7 +168,7 @@ Hash the ZIP on the client. Files under about 8 MiB can be sent in one request:
 ```http
 PUT /api/v1/artifacts/<sha256>
 Content-Type: application/zip
-Authorization: Bearer <ADMIN_TOKEN>
+Authorization: Bearer <SESSION_TOKEN>
 ```
 
 Larger files should be chunked so each request stays under Cloudflare's 100 MB upload limit. The default chunk size is 8 MiB and must be between 256 KiB and 32 MiB. An unfinished session with the same SHA-256, size, and chunk size is reused; chunks that already arrived are skipped:
@@ -212,7 +213,7 @@ The API hashes the assembled file. A URL hash that does not match never enters t
 
 `mod-platform-client` and `mod-platform-server` are reserved first-party plugin IDs. Only `platform.manage` (superadmin / CI) may register them. Pack sync may update the matching `ModPlatformClient` / `ModPlatformServer` folders; other packs still cannot overwrite those roots.
 
-`dependsOn` is a list of registered Mod IDs. Creating or publishing a Pack expands those prerequisites (including transitive ones) into `entries` so the updater downloads them automatically. Prerequisites are listed before the mods that need them.
+`dependsOn` lists registered Mod IDs. Draft creation, preview and publication expand transitive prerequisites before dependents. An explicit prerequisite keeps its pinned version, `required` flag and `contents` regardless of input order. Duplicate entries, cycles and unknown pinned versions return `422 VALIDATION`; the API does not silently replace a bad pin.
 
 `contentSlots` is an optional list of subfolders on the install root, for example `Avatars` and `Dances` on `Z_CustomAvatars`. The API also suggests slots from ZIP child folders and the ModInfo description. Content is a reusable catalog per mod, not one ZIP per slot:
 
@@ -235,7 +236,7 @@ Omit `id` to get `pack_<uuid>`. An existing `id` updates that draft.
 ```json
 {
   "name": "Production pack",
-  "gameVersion": "3.0.1-b4",
+  "gameVersion": "3.5.0",
   "entries": [
     {
       "modId": "example-vehicles",
@@ -249,19 +250,19 @@ Omit `id` to get `pack_<uuid>`. An existing `id` updates that draft.
 }
 ```
 
-If a Mod version declares compatible game versions and the Pack version is outside that range, create fails. The current client and server string `3.5.0` (and a possible dedicated `3.50.0`) are treated as the same build; the previous `3.4.0` / `3.40.0` pair, the `3.3.0` / `3.30.0` pair, the `3.2.0` / `3.20.0` pair, and the `3.1.0` / `3.10.14` pair are still mapped. With `gameVersionRange` `major`, a `3.0` Mod can enter a `3.5.0` Pack but not `4.0`. Unchecked still means exact match.
+The client and server target `V 3.5.0` (Steam Build `27246757`). Exact version matching recognizes `3.20.0` as an alias for `3.2.0` and `3.10.14` as an alias for `3.1.0`. With `gameVersionRange: "major"`, a `3.0` Mod can enter a `3.5.0` Pack but not `4.0`. Creating a Pack outside a Mod’s declared range fails. A version match does not certify live game compatibility.
 
 ## Publish a ModPack
 
 ```http
 POST /api/v1/packs/production-pack/releases
-Authorization: Bearer <ADMIN_TOKEN>
+Authorization: Bearer <SESSION_TOKEN>
 Content-Type: application/json
 
 {}
 ```
 
-Publish writes an immutable manifest and signs it with Ed25519. Editing the draft does not change older releases.
+Publication assigns the next `packVersion` (highest recorded version for this pack plus one), signs the immutable manifest with Ed25519 and updates the latest release in one serialized write. Editing the draft does not change older releases. Draft `previewDiff` and release `diff` both count changes to overlay ID, path, SHA-256 or merge order, even when the base Mod version has not changed.
 
 ## Register a game server
 
@@ -275,9 +276,23 @@ Publish writes an immutable manifest and signs it with Ed25519. Editing the draf
 
 `publicAddress` is still accepted as a single value. Addresses are optional; resolve and handshake prefer `serverId`. `GET /api/v1/public/servers/resolve?serverId=` or `?address=` both work. Several servers may register the same LAN address. The server plugin merges listen addresses with `PUT /api/v1/servers/:id/addresses`.
 
-The response `config` matches plugin `server.config.json` (`BaseUrl`, `ServerId`, `ServerToken`, `GameVersion`, `RefreshSeconds`, `HandshakeTimeoutSeconds`). The token is returned once; paste it over the plugin file immediately. If it is lost, `POST /api/v1/servers/{id}/reset-token` issues a new one (same permission as update/delete) and invalidates the previous token.
+The response `config` matches plugin `server.config.json` (`BaseUrl`, `ServerId`, `ServerToken`, `GameVersion`, `RefreshSeconds`, `HandshakeTimeoutSeconds`, `AutoSync`, `AutoRestart`). Save it privately. If lost, `POST /api/v1/servers/{id}/reset-token` issues a new token (same permission as update/delete) and invalidates the previous one.
 
-`POST /api/v1/servers/{id}/bundle` returns an `application/zip` you extract into the dedicated server `Mods` folder. It includes only `ModPlatformServer` (the official server plugin when published, plus `server.config.json` with the same fields as registration). Other subscribed pack mods are not in the zip; the plugin downloads them after startup. Send `{ "token": "<current ServerToken>" }` when the page still has the token; otherwise `{ "rotateToken": true }` issues a new one (old token stops working). The JSON is also echoed in the `x-server-config` header (base64url). Owners can download their own servers; community admins can download any.
+### Server plugin bundle
+
+Owners or users with `server.manage` can call `POST /api/v1/servers/{id}/bundle` with `{ "token": "<current ServerToken>" }` or, if lost, `{ "rotateToken": true }`. The API uses the active release’s `mod-platform-server` if listed; otherwise it looks up the latest eligible official plugin. A disallowed pinned plugin does not fall back to another version.
+
+- `200 application/zip`: extract into the dedicated server’s `Mods` folder. Only `ModPlatformServer` and its generated `server.config.json` are bundled. The plugin can fetch the other applicable mods at startup. The `x-server-config` header contains the same sensitive JSON encoded as base64url.
+- `422 VALIDATION`: no active release, no eligible server plugin, or an incomplete plugin (missing or empty `ModInfo.xml` or `ModPlatform.Server.dll` under `ModPlatformServer`). Missing or invalid token input without a rotation request also returns 422.
+- `409 CONFLICT`: the owner, token, pack binding, game version, active release or selected plugin changed during assembly. Refresh the server state and retry.
+
+Rotation and the successful `server.bundle` audit entry are committed only after ZIP creation and the final state check, before streaming the response. A failed build or conflict does not rotate the token.
+
+### HTTP handshake v1
+
+`POST /api/v1/public/handshakes` accepts `serverId` or `address`, `playerIds` and `hello` (32 KiB request limit). `202` with `serverId` and `expiresAt` acknowledges storage, not admission. Within two minutes the dedicated server can post `playerIds` to `/api/v1/servers/{id}/pending-handshake/claim`. One match consumes the hello across all its aliases; absent, expired or consumed records return `404 HANDSHAKE_NOT_FOUND`.
+
+The plugin checks the hello against `GET /api/v1/servers/{id}/assignment`. The API’s `acceptingPlayers` flag does not override local sync or restart checks. `hello.artifactFingerprint` covers only `both` mods and their overlays. Send `""` for an empty shared set; a missing or `null` value is not equivalent. For canonical lists over 4096 characters, send `sha256:` plus the lowercase SHA-256 of the entire UTF-8 list, never a truncated prefix. See [Protocol v1](PROTOCOL.md).
 
 ## Submit a diagnostic
 
@@ -285,7 +300,7 @@ The response `config` matches plugin `server.config.json` (`BaseUrl`, `ServerId`
 {
   "sessionId": "uuid",
   "side": "client",
-  "gameVersion": "3.0.1-b4",
+  "gameVersion": "3.5.0",
   "packId": "production-pack",
   "packVersion": 3,
   "stage": "game_startup",
@@ -298,3 +313,8 @@ The response `config` matches plugin `server.config.json` (`BaseUrl`, `ServerId`
 ```
 
 The API redacts credentials, IPs, home directories, and player platform ids, then fingerprints from game version, exception type, normalized stack, and ModPack.
+
+`GET /api/v1/diagnostics/matrix` returns `rows` and a platform-wide `block` object. `block.samples` counts successes and crashes; `block.rate` is crashes divided by those samples (zero with no samples). `exceptionType: "Success"` or a stage of `successful_session`, `plugin_initialized`, `pack_sync_ok` or `pack_sync_current` counts as success. Otherwise only `unhandled_exception`, `unobserved_task` and `crash` count as crashes. `pack_sync_failed` is a sync failure, not a crash.
+
+- `block.alert` is true when both `CRASH_RATE_MIN_SAMPLES` (default 8) and `CRASH_RATE_BLOCK_THRESHOLD` (default 0.35) are met or exceeded. The `crash-rate` webhook goes to `ALERT_WEBHOOK_URL` only when an incoming event changes the alert from `false` to `true`. It does not repeat while the alert stays active.
+- `block.blocked` reflects the actual manual pause (`settings.distributionPaused`), controlled by `POST /api/v1/admin/distribution`. Diagnostics never pause or resume distribution.

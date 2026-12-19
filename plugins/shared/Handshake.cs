@@ -1,8 +1,34 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.Serialization;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace ModPlatform.Shared
 {
+    public static class HandshakeFingerprint
+    {
+        public static string FromHashes(IEnumerable<string> hashes)
+        {
+            var list = string.Join(",", hashes.Where(hash => !string.IsNullOrWhiteSpace(hash))
+                .Select(hash => hash.Trim().ToLowerInvariant())
+                .Distinct(StringComparer.Ordinal).OrderBy(hash => hash, StringComparer.Ordinal));
+            if (list.Length <= 4096) return list;
+            using (var sha = SHA256.Create())
+                return "sha256:" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(list))).Replace("-", "").ToLowerInvariant();
+        }
+
+        // Accept an old v1 list (including cached assignments) or a compact token.
+        // Only an explicit empty string represents a pack without shared artifacts.
+        public static string Normalize(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return value;
+            var hashes = value.Split(',');
+            return hashes.Any(string.IsNullOrWhiteSpace) ? null : FromHashes(hashes);
+        }
+    }
+
     public static class HandshakeReasons
     {
         public const string Ok = "OK";

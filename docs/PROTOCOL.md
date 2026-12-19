@@ -31,11 +31,21 @@ The client plugin posts the hello to `POST /api/v1/public/handshakes` (not a cus
 - `hello.protocolVersion` (must be `1`)
 - `hello.pluginVersion`, `hello.gameVersion`, `hello.steamBuildId`
 - `hello.packId`, `hello.packVersion`, `hello.keyId`
-- `hello.artifactFingerprint`: sorted lowercase SHA-256 list from `.modplatform/state.json`
+- `hello.artifactFingerprint`: shared artifact fingerprint from `managedRoots` in the local `state.json`
 
 The dedicated-server plugin claims that payload with `POST /api/v1/servers/{id}/pending-handshake/claim` using the server token, then compares it to the assignment `handshake` policy. Missing plugin, timeout, paused distribution, revoked release, game-version mismatch, or hash mismatch all disconnect the player with a reason code and launcher URL. Pending hellos expire after two minutes and are consumed on claim.
 
 A custom plugin can still claim matching hashes; the gate exists to stop ordinary unsynced clients, not a dedicated spoofed DLL. The server never accepts arbitrary artifact URLs from the client.
+
+### Shared artifact fingerprints and v1 upgrades
+
+The client uses local install records and the API uses the release manifest. Both compute the same fingerprint:
+
+1. Exclude mods with `installSide` set to `client` or `server`, including their overlays. Collect the remaining mod and overlay SHA-256 hashes, trim whitespace, lowercase, drop empty values, deduplicate, sort in ascending ordinal order and join with commas, without spaces or a trailing newline.
+2. For up to 4096 characters (at most 63 distinct SHA-256 hashes), send the canonical list unchanged. With no shared artifacts, send `""` explicitly. A missing or `null` value does not mean `""`; a policy without an active release has a `null` fingerprint and still denies entry.
+3. For longer lists, send `sha256:` followed by the 64 lowercase hex digits of SHA-256 over the entire UTF-8 list (71 characters total). Never truncate. This fingerprint covers the artifact set only; release diffs also compare overlay IDs, paths and hashes in merge order.
+
+Upgrade the API first, then dedicated servers, then clients. The new API converts complete legacy lists before storage. Resubmit previously truncated hellos. Old clients must upgrade if the entire request exceeds the 32 KiB body limit. Old servers need a refreshed assignment to compare compact fingerprints and must upgrade for packs without shared artifacts because they reject `""`. New servers understand cached legacy lists but cannot reconstruct data truncated by an old API.
 
 ## Server assignment
 

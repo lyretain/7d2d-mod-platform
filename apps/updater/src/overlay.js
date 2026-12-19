@@ -9,7 +9,22 @@ export function remapOverlayEntry(entryName, slotPath, installRoots = []) {
 }
 
 export function overlayKey(overlays = []) {
-  return (overlays || []).map((item) => `${item.id}:${item.sha256 || ''}`).sort().join('|');
+  // Entries in a slot are applied in manifest order: the last writer wins.
+  return JSON.stringify((overlays || []).map(({ id, path, sha256 }) => [id, path, sha256]));
+}
+
+export function changedSlots(previous, desired) {
+  const slots = new Map();
+  for (const [group, items] of [['before', previous], ['after', desired]]) {
+    for (const item of items || []) {
+      const key = process.platform === 'win32' ? item.path.toLowerCase() : item.path;
+      const slot = slots.get(key) || { before: [], after: [] };
+      slot.path = item.path;
+      slot[group].push(item);
+      slots.set(key, slot);
+    }
+  }
+  return [...slots.values()].filter(({ before, after }) => overlayKey(before) !== overlayKey(after));
 }
 
 export function manifestArtifacts(mod) {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, shallowRef } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api/client';
 import { uploadContentZips, zipFilesFrom } from '../lib/content-upload';
@@ -7,10 +7,11 @@ import type { UploadProgress } from '../api/client';
 import UiModal from '../components/UiModal.vue';
 import UiProgress from '../components/UiProgress.vue';
 import ContentFileList from '../components/ContentFileList.vue';
+import { useLatestRequest } from '../composables/useLatestRequest';
 import { i18n, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
 import { prettyBytes } from '../lib/format';
-import { catalog, loadPacks, type ContentItem, type ModRow } from '../stores/catalog';
+import { catalog, fetchMod, invalidatePacks, loadPacks, type ContentItem, type ModRow } from '../stores/catalog';
 import { can } from '../stores/session';
 import { ensureAdult, isAdultMod, isAdultVerified } from '../stores/adult';
 import { showToast } from '../stores/toast';
@@ -18,8 +19,10 @@ import R18Badge from '../components/R18Badge.vue';
 
 const route = useRoute();
 const router = useRouter();
-const mod = ref<ModRow | null>(null);
-const contents = ref<ContentItem[]>([]);
+const id = String(route.params.id);
+const detailRequest = useLatestRequest();
+const mod = shallowRef<ModRow | null>(null);
+const contents = shallowRef<ContentItem[]>([]);
 const picked = reactive<Record<string, string[]>>({});
 const license = ref(false);
 const busy = ref('');
@@ -41,25 +44,24 @@ function itemsFor(slotId: string) {
 async function toggleContent(slotId: string, contentId: string) {
   const item = contents.value.find((row) => row.id === contentId);
   if (item?.r18 && !isAdultVerified()) {
-    if (!await ensureAdult()) return;
-    await load();
+    if (!await ensureAdult() || detailRequest.signal.aborted || !await load()) return;
   }
   const current = picked[slotId] || [];
   picked[slotId] = current.includes(contentId) ? current.filter((id) => id !== contentId) : current.concat(contentId);
 }
 
 async function load() {
+  const signal = detailRequest.begin();
   try {
-    const id = String(route.params.id);
-    const [detail, listed] = await Promise.all([
-      api<ModRow>(`/api/v1/mods/${encodeURIComponent(id)}`),
-      api<{ contents: ContentItem[] }>(`/api/v1/mods/${encodeURIComponent(id)}/contents`)
-    ]);
+    const detail = await fetchMod(id, signal);
+    if (signal.aborted) return false;
     mod.value = detail;
-    contents.value = listed.contents || detail.contents || [];
+    contents.value = detail.contents || [];
     if (!upload.slotId && slots.value[0]) upload.slotId = slots.value[0].id;
+    return true;
   } catch (error) {
-    fail(error);
+    if (!signal.aborted) fail(error);
+    return false;
   }
 }
 
@@ -82,21 +84,23 @@ async function submitContents(list: FileList | null, input?: HTMLInputElement) {
     busy.value = slotId;
     const result = await uploadContentZips({
       files,
-      modId: String(route.params.id),
+      modId: id,
       slotId,
       name: upload.name,
       description: upload.description,
       r18: upload.r18,
       onProgress: trackBatch
     });
+    if (detailRequest.signal.aborted) return;
     upload.name = '';
     upload.description = '';
     upload.r18 = false;
     progress.value = { active: false, percent: 100, label: '' };
     if (!result.created.length) throw new Error(result.errors.map((item) => t('content.batchFail', { name: item.name, error: item.message })).join('\n') || t('mod.needZip'));
     ok(result.created, result.errors.length ? t('content.batchPartial', { ok: result.created.length, fail: result.errors.length }) : t('content.uploadedN', { n: result.created.length }));
-    await load();
-    for (const item of result.created) toggleContent(slotId, item.id);
+    if (await load()) {
+      for (const item of result.created) await toggleContent(slotId, item.id);
+    }
   } catch (error) {
     progress.value.active = false;
     fail(error);
@@ -114,13 +118,15 @@ function selectedContents() {
   return Object.keys(out).length ? out : undefined;
 }
 
-function openDialog(mode: 'create' | 'add') {
+async function openDialog(mode: 'create' | 'add') {
   if (!can('pack.publish')) return showToast(t('ws.needAdmin'), 'warn');
   if (!mod.value?.latestVersion) return showToast(t('ws.noVersion'), 'warn');
   dialogMode.value = mode;
   if (mode === 'create') {
     if (!packName.value) packName.value = mod.value.name || mod.value.id;
     if (!packGame.value) packGame.value = (mod.value.gameVersions || [])[0] || '';
+  } else if (!await loadPacks({ silent: true }) || detailRequest.signal.aborted || dialogMode.value !== mode) {
+    return;
   }
   dialogOpen.value = true;
 }
@@ -147,7 +153,8 @@ async function submitDialog() {
       });
     }
     dialogOpen.value = false;
-    await loadPacks({ silent: true });
+    if (detailRequest.signal.aborted) return;
+    invalidatePacks();
     ok(pack, t('ws.createdPick'));
     await router.push(`/packs/${encodeURIComponent(pack.id)}`);
   } catch (error) {
@@ -156,9 +163,11 @@ async function submitDialog() {
 }
 
 onMounted(async () => {
-  await Promise.all([loadPacks({ silent: true }), load()]);
+  if (!await load()) return;
   if (isAdultMod(mod.value) && !isAdultVerified()) {
-    if (!await ensureAdult()) {
+    const verified = await ensureAdult();
+    if (detailRequest.signal.aborted) return;
+    if (!verified) {
       await router.push('/workshop');
       return;
     }
@@ -233,7 +242,7 @@ onMounted(async () => {
         <label class="field">{{ t('ws.dlgName') }}</label>
         <input v-model="packName" class="input mb-3" :placeholder="t('ws.phName')">
         <label class="field">{{ t('ws.dlgGame') }}</label>
-        <input v-model="packGame" class="input mb-3" placeholder="3.2.0">
+        <input v-model="packGame" class="input mb-3" placeholder="3.5.0">
       </div>
       <div v-else>
         <label class="field">{{ t('ws.dlgPack') }}</label>

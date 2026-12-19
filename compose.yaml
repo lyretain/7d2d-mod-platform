@@ -35,8 +35,10 @@ services:
       - "${PORT:-8080}:8080"
     volumes:
       - mod-platform-data:/app/data
+      - mod-platform-clamav:/var/lib/clamav
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health/live').then(r=>{if(!r.ok)process.exit(1)})"]
+      start_period: 5m
       interval: 30s
       timeout: 5s
       retries: 3
@@ -73,5 +75,6 @@ services:
 
 volumes:
   mod-platform-data:
+  mod-platform-clamav:
   mod-platform-pg:
   mod-platform-minio:

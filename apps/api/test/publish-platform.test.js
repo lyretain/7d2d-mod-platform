@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import { createApp } from '../src/app.js';
 import { SigningService } from '../src/signing.js';
 import { JsonStore } from '../src/store.js';
 import { sha256 } from '../src/util.js';
+import { LAUNCHER_VERSION } from '../../launcher/src/version.js';
 import { createStoredZip } from '../../updater/test/zip-helper.js';
 import { describeApiError, packArtifacts, parseOriginAddress, pluginSpecFromZip, pluginVersionFromFiles, publishPlatform, requestHeaders, resolvePublishTarget, zipPluginFolder } from '../../../deploy/publish-platform.js';
 
@@ -81,6 +82,30 @@ test('plugin zip version is read from plugin-version.json', () => {
   assert.equal(spec.installSide, 'client');
   assert.equal(spec.root, 'ModPlatformClient');
   assert.equal(pluginVersionFromFiles({ 'ModPlatformServer/ModInfo.xml': '<xml><Version value="0.2.11.0" /></xml>' }, 'ModPlatformServer'), '0.2.11');
+});
+
+test('pack-only ignores stale launcher names and checks embedded versions before upload', async (t) => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), 'launcher-pack-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const options = {
+    outputDir, clientDir: path.join(outputDir, 'client'), serverDir: path.join(outputDir, 'server'),
+    publishLauncher: true, packOnly: true
+  };
+  const current = path.join(outputDir, `ModPlatformLauncher-${LAUNCHER_VERSION}-win32.zip`);
+  const stale = path.join(outputDir, 'ModPlatformLauncher-99.0.0-win32.zip');
+  const archive = (version, buildVersion) => createStoredZip({
+    'apps/launcher/src/cli.js': 'console.log(1)',
+    'package.json': JSON.stringify({ version }),
+    'launcher-version.json': `\uFEFF${JSON.stringify({ version: buildVersion })}`
+  });
+  await writeFile(stale, archive('99.0.0', '99.0.0'));
+  await writeFile(current, archive(LAUNCHER_VERSION, LAUNCHER_VERSION));
+  assert.equal((await publishPlatform(options)).skipped, 'pack-only');
+  await assert.rejects(publishPlatform({ ...options, launcherZip: stale }), /Launcher ZIP version/);
+  await writeFile(current, archive(LAUNCHER_VERSION, '0.0.0'));
+  await assert.rejects(publishPlatform(options), /Launcher ZIP version/);
+  await writeFile(current, archive('0.0.0', LAUNCHER_VERSION));
+  await assert.rejects(publishPlatform(options), /Launcher ZIP version/);
 });
 
 test('CI can upload first-party plugins and developers cannot register those ids', async (t) => {

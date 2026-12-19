@@ -35,6 +35,7 @@ Each folder contains:
 
 - the plugin DLL
 - `ModPlatform.Shared.dll`
+- `BouncyCastle.Cryptography.dll` and the upstream MIT notice `BouncyCastle.Cryptography.LICENSE.md`
 - `ModInfo.xml`
 - the matching config file
 
@@ -58,7 +59,9 @@ After install, edit the platform URL, game version, server id, and server token 
 
 ## 3. Rebuild
 
-The build script prefers a modern .NET SDK. If none is installed it uses the Windows C# compiler.
+The script prefers .NET SDK 8 or newer. It checks `PluginIdentity.cs` against `project-versions.json` and CLI overrides, stopping on mismatches without editing source. Use `-OutDir` for a separate package directory, never the live `Mods` directory. Intermediate builds use a temporary directory.
+
+SDK builds require `Assembly-CSharp.dll`, `LogLibrary.dll`, `UnityEngine.CoreModule.dll`, and `Newtonsoft.Json.dll` from the game. The cache used by `deploy/fetch-game-managed.ps1` and any `GAME_MANAGED_URL` archive must contain all four. The game supplies Newtonsoft.Json; do not redistribute it. The build restores Bouncy Castle from NuGet and copies the `netstandard2.0` DLL and upstream MIT license into both packages.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass `
@@ -75,6 +78,17 @@ E:\Project\artifacts\plugins
 ```
 
 After every 7 Days to Die update, rebuild against the new `Assembly-CSharp.dll` and test again.
+
+The optional `-CscPath` fallback accepts modern Roslyn `csc.exe` or a `csc.dll` runnable via `dotnet exec`. Supply the complete game `Managed` directory and a restored NuGet package under `NUGET_PACKAGES` or the user's `.nuget/packages`. The inbox legacy .NET Framework compiler does not support the required C# syntax.
+
+Isolated test from the repository root (requires the .NET 8 runtime and Node.js 22). This runs against the packaged shared and signature libraries with temporary files and a loopback fixture, without launching the game.
+
+```powershell
+$t = Join-Path $env:TEMP ([guid]::NewGuid().ToString('N'))
+$managed = "G:\SteamLibrary\steamapps\common\7 Days To Die\7DaysToDie_Data\Managed"
+.\deploy\build-plugins.ps1 -GameManagedDir $managed -OutDir "$t\plugins"
+dotnet run --project plugins/tests/PackSync.Tests.csproj --artifacts-path "$t\tests" "-p:GameManagedDir=$managed" "-p:PluginPackageDir=$t\plugins"
+```
 
 GitHub Actions rebuilds and zips those folders when the plugin version changes on `main`, and can upload them to the management platform as `mod-platform-client` / `mod-platform-server`. See [DEPLOYMENT.md](DEPLOYMENT.md) section 4.
 
@@ -102,10 +116,10 @@ The plugin looks for config in this order: the current Mod directory (`Mod.Path`
 The server plugin periodically:
 
 - fetches the current ModPack from the platform
-- downloads, SHA-256-checks, and installs **server and shared** mods into sibling `Mods` (`AutoSync` is on by default); existing same-name folders are claimed and updated, and no longer fail as “unmanaged”
+- verifies the manifest's Ed25519 signature and lifetime, checks ZIP SHA-256 hashes, and installs **server and shared** mods into sibling `Mods` (`AutoSync` is on by default). An unmanaged directory with the same name blocks installation; back it up and move it out of `Mods` first
 - incrementally updates on the next refresh after a new Pack Release
 - writes local `current-assignment.json` and reports `sync-status`
-- requires a restart after DLL or first-time installs; content-only overlay updates can go live without kicking players. With `AutoRestart=true` the process exits after a restart-required download
+- blocks admission after committed DLL or restart-required updates. With `AutoRestart=true`, the server requests exit at most once per process; an external supervisor must start it again. Overlay-only changes replace the affected slots
 - reports diagnostics when a refresh fails
 
 ## 5. Client config
@@ -132,6 +146,12 @@ You can also change these in game: main menu or ESC → **Options** → **Mod pl
 
 The plugins themselves and Harmony/DLL Mods usually need EAC off. DLL Mods must be installed before the game starts. After a DLL download while the game is running, quit and start again.
 
+At startup the server waits for a valid online assignment matching local state. A cached `current-assignment.json` cannot grant admission. `sync_pending` means a locked swap was rolled back: the previous state is retained, admission stays closed, and polling retries without auto-exiting. For persistent locks, stop the server, release the lock and, if necessary, use the external updater offline. Startup recovery rechecks signatures and cached artifacts for the same install side. DLLs replaced during startup require one more restart.
+
+`Mods/.modplatform` holds state, cache, keys, journals and backups. A lone legacy `ModPlatformServer/.modplatform` migrates automatically. If both directories exist, sync stops. Stop the server, back up both directories, and reconcile `state.json`, keys and outstanding transactions with the actual installation. Keep the matching directory at `Mods/.modplatform`; do not blindly merge or overwrite them. Backups can contain server tokens; keep them private.
+
+First-use trust requires HTTPS, loopback or a preinstalled key for remote HTTP. The plugin pins `plugin-trusted-key.json` and also checks the external updater's `trusted-key.json` when present. For rotation, have an administrator verify the new key and `keyId` independently before updating trust files. Offline recovery cannot learn of new revocations.
+
 ## 7. Confirm the plugin loaded
 
 After starting the game or dedicated server, look for:
@@ -144,14 +164,14 @@ After starting the game or dedicated server, look for:
 After a successful assignment the server also logs:
 
 ```text
-[ModPlatform] Active pack <packId> v<version>
+[ModPlatform] Assigned pack <packId> v<version> accepting=True
 ```
 
 If those lines are missing, check:
 
 - the folder sits directly under `Mods`
 - `ModInfo.xml` exists
-- the main plugin DLL and `ModPlatform.Shared.dll` are both present
+- the main plugin DLL, `ModPlatform.Shared.dll` and `BouncyCastle.Cryptography.dll` are all present
 - the DLLs were built for this game version
 - EAC is off
 - the config file name is correct
@@ -166,7 +186,7 @@ The plugins already do:
 - the dedicated server polls assignment every 60 seconds and installs **server and shared** mods; content overlays can go live without kicking players
 - a registered mod may set `installSide` to `both` (default), `server`, or `client`. Handshake fingerprints only include `both`
 - the server claims that handshake by Steam/EOS/name and rejects unsynced, version-mismatched, or timed-out players on `PlayerLogin` / `PlayerSpawning`, with a kick reason that includes the launcher URL. Handshake wait is at least 120s (180s while a `syncing` hello is in flight) so a large content overlay cannot lose the race to the old 15s default
-- sync claims same-name folders the Pack already declared; the server cache lives in `ModPlatformServer/.modplatform`
+- official self-updates require matching plugin IDs and roots; existing bootstrap bundles must contain `ModInfo.xml` and their respective DLL. Updates preserve `client.config.json`, `server.config.json`, and the server's cached assignment
 
 Upgrade client and server plugins together to `0.2.14`. Side-aware auto-update only installs server or client mods on the matching side; older plugins still install everything. Handshake fingerprints ignore server-only and client-only artifacts, so mixed packs need this plugin version. Official `mod-platform-client` / `mod-platform-server` entries in a Pack can update the matching plugin folders.
 

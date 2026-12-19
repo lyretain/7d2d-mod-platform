@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { Plus } from 'lucide-vue-next';
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api } from '../api/client';
+import { api, request } from '../api/client';
+import { askConfirm } from '../stores/confirm';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
+import { useLatestRequest } from '../composables/useLatestRequest';
 import { i18n, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
 import { catalog, loadPacks, packOptionLabel } from '../stores/catalog';
@@ -18,11 +20,13 @@ const name = ref('');
 const serverId = ref('');
 const packId = ref('');
 const addresses = ref('');
-const configText = ref('');
+const configText = ref(t('srv.tokenIdle'));
 const configJson = ref('');
 const configServerId = ref('');
 const bundling = ref(false);
-const servers = ref<Record<string, unknown>[]>([]);
+const servers = shallowRef<Record<string, unknown>[]>([]);
+const serverRequest = useLatestRequest();
+const selection = useLatestRequest();
 
 const currentId = computed(() => (creating.value ? '' : String(route.params.id || '')));
 const current = computed(() => servers.value.find((item) => String(item.id) === currentId.value) || null);
@@ -40,12 +44,12 @@ function serverHint(row: Record<string, unknown>) {
 
 function pluginConfig(created: any) {
   if (created?.config) return created.config;
-  const pack = catalog.packs.find((item) => item.id === created?.packId) || {};
+  const pack = catalog.packs.find((item) => item.id === created?.packId);
   return {
     BaseUrl: location.origin,
     ServerId: created.serverId,
     ServerToken: created.token,
-    GameVersion: pack.gameVersion || '3.2.0',
+    GameVersion: pack?.gameVersion || '3.5.0',
     RefreshSeconds: 60,
     HandshakeTimeoutSeconds: 180,
     AutoSync: true,
@@ -85,12 +89,14 @@ function fillForm(row: Record<string, unknown>) {
 }
 
 async function loadServers(opts?: { silent?: boolean }) {
+  const signal = serverRequest.begin();
   try {
-    const data = await api<{ servers: Record<string, unknown>[] }>('/api/v1/servers');
+    const data = await api<{ servers: Record<string, unknown>[] }>('/api/v1/servers', { signal });
+    if (signal.aborted) return;
     servers.value = data.servers || [];
-    ok(data, t('srv.loaded'), opts?.silent);
+    if (!opts?.silent) ok(data, t('srv.loaded'));
   } catch (error) {
-    fail(error);
+    if (!signal.aborted) fail(error);
   }
 }
 
@@ -104,24 +110,26 @@ async function selectServer(id: string) {
 }
 
 function startCreate() {
+  selection.begin();
   creating.value = true;
   resetForm();
   if (route.params.id) router.push('/servers');
 }
 
 async function createServer() {
+  const signal = selection.signal;
   try {
     const created = await api<any>('/api/v1/servers', {
       method: 'POST',
       body: JSON.stringify({ name: name.value, packId: packId.value, publicAddresses: addresses.value })
     });
+    if (signal.aborted) return;
     const id = created.serverId || created.config?.ServerId || '';
     serverId.value = id;
     showConfig(created);
     ok(created, t('srv.created'));
-    creating.value = false;
     await loadServers({ silent: true });
-    if (id) await selectServer(id);
+    if (id && !signal.aborted) await selectServer(id);
   } catch (error) {
     fail(error);
   }
@@ -147,10 +155,12 @@ function canManageSelected() {
 }
 
 async function resetServerToken() {
+  const signal = selection.begin();
   try {
     if (!serverId.value) throw new Error(t('srv.needSelect'));
-    if (!window.confirm(t('srv.confirmReset'))) throw new Error(t('cancelled'));
+    if (!await askConfirm({ title: t('srv.resetToken'), hint: t('srv.confirmReset') }) || signal.aborted) return;
     const result = await api<any>(`/api/v1/servers/${encodeURIComponent(serverId.value)}/reset-token`, { method: 'POST' });
+    if (signal.aborted) return;
     showConfig(result);
     ok(result, t('srv.tokenReset'));
   } catch (error) {
@@ -159,15 +169,17 @@ async function resetServerToken() {
 }
 
 async function deleteServer() {
+  const signal = selection.begin();
   try {
     if (!serverId.value) throw new Error(t('srv.needSelect'));
-    if (!window.confirm(t('srv.confirmDelete'))) throw new Error(t('cancelled'));
+    if (!await askConfirm({ title: t('srv.delete'), hint: t('srv.confirmDelete') }) || signal.aborted) return;
     const result = await api(`/api/v1/servers/${encodeURIComponent(serverId.value)}`, { method: 'DELETE' });
+    if (signal.aborted) return;
     ok(result, t('srv.deleted'));
     creating.value = false;
     resetForm();
     await loadServers({ silent: true });
-    await router.push('/servers');
+    if (!signal.aborted) await router.push('/servers');
   } catch (error) {
     fail(error);
   }
@@ -199,26 +211,19 @@ function decodeServerConfigHeader(value: string | null) {
 }
 
 async function downloadBundle() {
+  const signal = selection.begin();
   try {
     if (creating.value || !serverId.value) throw new Error(t('srv.needSelect'));
     const token = currentServerToken();
-    if (!token && !window.confirm(t('srv.confirmBundleRotate'))) throw new Error(t('cancelled'));
+    if (!token && !await askConfirm({ title: t('srv.bundle'), hint: t('srv.confirmBundleRotate') })) return;
+    if (signal.aborted) return;
     bundling.value = true;
-    const response = await fetch(`/api/v1/servers/${encodeURIComponent(serverId.value)}/bundle`, {
+    const response = await request(`/api/v1/servers/${encodeURIComponent(serverId.value)}/bundle`, {
       method: 'POST',
-      headers: {
-        authorization: `Bearer ${localStorage.getItem('modPlatformToken') || ''}`,
-        'content-type': 'application/json'
-      },
       body: JSON.stringify(token ? { token } : { rotateToken: true })
     });
-    if (!response.ok) {
-      let body: { error?: { message?: string } } = {};
-      try { body = await response.json(); } catch { /* empty */ }
-      throw new Error(body.error?.message || `HTTP ${response.status}`);
-    }
     const config = decodeServerConfigHeader(response.headers.get('x-server-config'));
-    if (config) showConfig({ config, serverId: serverId.value });
+    if (config && !signal.aborted) showConfig({ config, serverId: serverId.value });
     const blob = await response.blob();
     const href = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -236,30 +241,29 @@ async function downloadBundle() {
 }
 
 watch(() => route.params.id, (id) => {
-  if (!id) {
-    if (!creating.value) resetForm();
-    return;
-  }
-  creating.value = false;
-  const row = servers.value.find((item) => String(item.id) === String(id));
-  if (row) fillForm(row);
+  selection.begin();
+  if (id) creating.value = false;
+  if (!creating.value && !current.value) resetForm();
 });
 
-onMounted(async () => {
-  configText.value = t('srv.tokenIdle');
-  await Promise.all([loadPacks({ silent: true }), loadServers({ silent: true })]);
-  const id = String(route.params.id || '');
-  const row = id ? servers.value.find((item) => String(item.id) === id) : null;
-  if (row) fillForm(row);
+watch(current, (row, previous) => {
+  if (row && row.id !== previous?.id) fillForm(row);
+  else if (!row && !creating.value) resetForm();
 });
+
+let packsReady = false;
+watch([currentId, creating], async ([id, create]) => {
+  if ((id || create) && !packsReady) packsReady = Boolean(await loadPacks({ silent: true }));
+}, { immediate: true });
+void loadServers({ silent: true });
 </script>
 
 <template>
   <div :data-lang="i18n.lang">
     <HierarchyShell :empty="!creating && !currentId" :empty-text="t('srv.emptySelect')">
       <template #toolbar>
-        <input v-model="query" class="input" :placeholder="t('srv.search')">
-        <button type="button" class="btn-primary shrink-0 px-3" :title="t('srv.new')" @click="startCreate">
+        <input v-model="query" class="input" :aria-label="t('srv.search')" :placeholder="t('srv.search')">
+        <button type="button" class="btn-primary shrink-0 px-3" :aria-label="t('srv.new')" :title="t('srv.new')" @click="startCreate">
           <Plus :size="16" />
         </button>
       </template>

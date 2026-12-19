@@ -26,7 +26,6 @@ export default defineConfig({
       '/api': apiProxy,
       '/status': apiProxy,
       '/guide': apiProxy,
-      '/admin-i18n.js': apiProxy,
       '/health': apiProxy
     }
   }

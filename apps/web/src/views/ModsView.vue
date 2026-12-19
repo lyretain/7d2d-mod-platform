@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, Plus } from 'lucide-vue-next';
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, reactive, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api, hashAndUploadZip, type UploadProgress } from '../api/client';
-import ContentFileList from '../components/ContentFileList.vue';
+import { useLatestRequest } from '../composables/useLatestRequest';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
 import UiProgress from '../components/UiProgress.vue';
@@ -12,11 +12,13 @@ import { i18n, t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
 import { prettyBytes } from '../lib/format';
 import { askConfirm } from '../stores/confirm';
-import { catalog, loadMods, type ContentItem, type ModRow } from '../stores/catalog';
+import { catalog, fetchMod, loadMods, type ContentItem, type ModRow } from '../stores/catalog';
 import { can } from '../stores/session';
 
 type Slot = { id: string; path: string; label?: string };
 
+const ContentFileList = defineAsyncComponent(() => import('../components/ContentFileList.vue'));
+const detailRequest = useLatestRequest();
 const route = useRoute();
 const router = useRouter();
 const query = ref('');
@@ -46,7 +48,7 @@ const reviewHint = ref('');
 const uploading = ref(false);
 const progress = ref({ active: false, percent: 0, label: '' });
 const mod = ref<ModRow | null>(null);
-const contents = ref<ContentItem[]>([]);
+const contents = shallowRef<ContentItem[]>([]);
 const newPath = ref('');
 const newLabel = ref('');
 const contentLicense = ref(false);
@@ -105,6 +107,10 @@ function resetForm() {
   };
   suggestedSlots.value = [];
   file.value = null;
+  contentUpload.slotId = '';
+  progress.value.active = false;
+  newPath.value = '';
+  newLabel.value = '';
   uploadResult.value = t('mod.uploadIdle');
   reviewHint.value = t('mod.reviewHint');
   refreshHint();
@@ -146,12 +152,16 @@ function trackProgress(event: UploadProgress) {
 }
 
 async function upload() {
+  const target = form.value;
   try {
     if (!file.value) throw new Error(t('mod.needZip'));
     uploading.value = true;
     uploadResult.value = t('mod.uploading', { name: file.value.name });
     trackProgress({ phase: 'hash', loaded: 0, total: file.value.size || 1 });
-    const result = await hashAndUploadZip(file.value, trackProgress);
+    const result = await hashAndUploadZip(file.value, (event) => {
+      if (form.value === target) trackProgress(event);
+    });
+    if (form.value !== target) return;
     form.value.artifactSha = result.hash;
     const analysis = result.review?.analysis;
     if (analysis) {
@@ -174,6 +184,7 @@ async function upload() {
     progress.value = { active: false, percent: 100, label: '' };
     ok(result, t('mod.uploadOk'));
   } catch (error) {
+    if (form.value !== target) return;
     progress.value.active = false;
     uploadResult.value = error instanceof Error ? error.message : String(error);
     fail(error);
@@ -183,6 +194,8 @@ async function upload() {
 }
 
 async function registerMod() {
+  const target = form.value;
+  const id = target.id;
   try {
     if (!form.value.license) throw new Error(t('mod.needLicense'));
     if (can('review.approve') && form.value.artifactSha) {
@@ -190,6 +203,7 @@ async function registerMod() {
         method: 'POST',
         body: JSON.stringify({ status: 'approved', licenseConfirmed: true })
       });
+      if (detailRequest.signal.aborted || form.value !== target || form.value.id !== id) return;
     }
     const result = await api('/api/v1/mods', {
       method: 'POST',
@@ -209,10 +223,10 @@ async function registerMod() {
         r18: form.value.r18
       })
     });
+    if (detailRequest.signal.aborted) return;
     ok(result, t('mod.registered'));
-    creating.value = false;
-    await loadMods({ silent: true });
-    await selectMod(form.value.id);
+    await loadMods({ silent: true, force: true });
+    if (form.value === target && !detailRequest.signal.aborted) await selectMod(id);
   } catch (error) {
     fail(error);
   }
@@ -229,16 +243,20 @@ function addExtraSlot() {
 }
 
 async function loadDetail(id: string) {
-  const [detail, listed] = await Promise.all([
-    api<ModRow>(`/api/v1/mods/${encodeURIComponent(id)}`),
-    api<{ contents: ContentItem[] }>(`/api/v1/mods/${encodeURIComponent(id)}/contents`)
-  ]);
-  mod.value = detail;
-  contents.value = listed.contents || detail.contents || [];
-  fillForm(detail);
-  if (!contentUpload.slotId && slots.value[0]) contentUpload.slotId = slots.value[0].id;
-  for (const slot of slots.value) {
-    if (openSlots[slot.id] == null) openSlots[slot.id] = true;
+  if (!id || id !== currentId.value) return;
+  const signal = detailRequest.begin();
+  try {
+    const detail = await fetchMod(id, signal);
+    if (signal.aborted) return;
+    mod.value = detail;
+    contents.value = detail.contents || [];
+    fillForm(detail);
+    if (!contentUpload.slotId && slots.value[0]) contentUpload.slotId = slots.value[0].id;
+    for (const slot of slots.value) {
+      if (openSlots[slot.id] == null) openSlots[slot.id] = true;
+    }
+  } catch (error) {
+    if (!signal.aborted) fail(error);
   }
 }
 
@@ -249,6 +267,7 @@ async function selectMod(id: string) {
 }
 
 function startCreate() {
+  detailRequest.begin();
   creating.value = true;
   mod.value = null;
   contents.value = [];
@@ -257,22 +276,25 @@ function startCreate() {
 }
 
 async function saveSlots(next: Slot[], messageKey = 'mod.slotSaved') {
-  const result = await api(`/api/v1/mods/${encodeURIComponent(currentId.value)}/slots`, {
+  const id = currentId.value;
+  const result = await api(`/api/v1/mods/${encodeURIComponent(id)}/slots`, {
     method: 'PUT',
     body: JSON.stringify({ slots: next })
   });
-  if (mod.value) mod.value.contentSlots = result.contentSlots || next;
+  if (detailRequest.signal.aborted) return;
+  if (mod.value?.id === id) mod.value.contentSlots = result.contentSlots || next;
   ok(result, t(messageKey));
-  await loadDetail(currentId.value);
-  await loadMods({ silent: true });
+  await Promise.all([loadDetail(id), loadMods({ silent: true, force: true })]);
 }
 
 async function addSlot() {
+  const target = form.value;
   try {
     const pathName = newPath.value.trim();
     if (!pathName) return;
     const next = slots.value.concat([{ id: pathName.toLocaleLowerCase('en-US'), path: pathName, label: newLabel.value.trim() || pathName }]);
     await saveSlots(next);
+    if (form.value !== target) return;
     newPath.value = '';
     newLabel.value = '';
   } catch (error) {
@@ -281,19 +303,20 @@ async function addSlot() {
 }
 
 async function removeSlot(slotId: string) {
+  const id = currentId.value;
   const slot = slots.value.find((item) => item.id === slotId);
   const name = slot?.label || slot?.path || slotId;
   if (!await askConfirm({
     title: t('mod.slotDelete'),
     hint: t('mod.slotDeleteConfirm', { name }),
     confirmLabel: t('content.deleteAgain')
-  })) return;
+  }) || id !== currentId.value) return;
   try {
-    const result = await api(`/api/v1/mods/${encodeURIComponent(currentId.value)}/slots/${encodeURIComponent(slotId)}`, { method: 'DELETE' });
-    if (mod.value) mod.value.contentSlots = result.contentSlots || [];
+    const result = await api(`/api/v1/mods/${encodeURIComponent(id)}/slots/${encodeURIComponent(slotId)}`, { method: 'DELETE' });
+    if (detailRequest.signal.aborted) return;
+    if (mod.value?.id === id) mod.value.contentSlots = result.contentSlots || [];
     ok(result, t('mod.slotRemoved'));
-    await loadDetail(currentId.value);
-    await loadMods({ silent: true });
+    await Promise.all([loadDetail(id), loadMods({ silent: true, force: true })]);
   } catch (error) {
     fail(error);
   }
@@ -309,6 +332,7 @@ function trackBatch(state: { index: number; total: number; file: File; event: Up
 }
 
 async function submitContents(list: FileList | null, input?: HTMLInputElement, slotId?: string) {
+  const id = currentId.value;
   try {
     if (!contentLicense.value) throw new Error(t('mod.needLicense'));
     const files = zipFilesFrom(list);
@@ -318,13 +342,16 @@ async function submitContents(list: FileList | null, input?: HTMLInputElement, s
     busy.value = target;
     const result = await uploadContentZips({
       files,
-      modId: currentId.value,
+      modId: id,
       slotId: target,
       name: contentUpload.name,
       description: contentUpload.description,
       r18: contentUpload.r18,
-      onProgress: trackBatch
+      onProgress: (event) => {
+        if (id === currentId.value) trackBatch(event);
+      }
     });
+    if (id !== currentId.value || detailRequest.signal.aborted) return;
     contentUpload.name = '';
     contentUpload.description = '';
     contentUpload.r18 = false;
@@ -341,40 +368,24 @@ async function submitContents(list: FileList | null, input?: HTMLInputElement, s
   }
 }
 
-watch(() => route.params.id, async (id) => {
-  if (!id) {
-    if (!creating.value) {
-      mod.value = null;
-      contents.value = [];
-    }
-    return;
-  }
+watch(() => route.params.id, (id) => {
+  if (!id && creating.value) return;
   creating.value = false;
-  try {
-    await loadDetail(String(id));
-  } catch (error) {
-    fail(error);
-  }
-});
-
-onMounted(async () => {
-  refreshHint();
-  reviewHint.value = t('mod.reviewHint');
-  uploadResult.value = t('mod.uploadIdle');
-  await loadMods({ silent: true });
-  const id = String(route.params.id || '');
-  if (id) {
-    try { await loadDetail(id); } catch (error) { fail(error); }
-  }
-});
+  mod.value = null;
+  contents.value = [];
+  resetForm();
+  if (id) void loadDetail(String(id));
+  else detailRequest.begin();
+}, { immediate: true });
+void loadMods({ silent: true });
 </script>
 
 <template>
   <div :data-lang="i18n.lang">
     <HierarchyShell :empty="!creating && !currentId" :empty-text="t('mod.emptySelect')">
       <template #toolbar>
-        <input v-model="query" class="input" :placeholder="t('mod.search')">
-        <button type="button" class="btn-primary shrink-0 px-3" :title="t('mod.new')" @click="startCreate">
+        <input v-model="query" type="search" class="input" :aria-label="t('mod.search')" :placeholder="t('mod.search')">
+        <button type="button" class="btn-primary shrink-0 px-3" :aria-label="t('mod.new')" :title="t('mod.new')" @click="startCreate">
           <Plus :size="16" />
         </button>
       </template>

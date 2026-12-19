@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { ChevronDown, ChevronRight, History, Package, Plus } from 'lucide-vue-next';
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api/client';
 import type { UploadProgress } from '../api/client';
-import ContentFileList from '../components/ContentFileList.vue';
+import { useLatestRequest } from '../composables/useLatestRequest';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
 import UiProgress from '../components/UiProgress.vue';
@@ -12,7 +12,7 @@ import { uploadContentZips, zipFilesFrom } from '../lib/content-upload';
 import { i18n, t } from '../i18n';
 import { confirmAction, fail, ok } from '../lib/feedback';
 import { prettyBytes } from '../lib/format';
-import { catalog, loadMods, loadPacks, type ContentItem, type ModRow, type PackRow } from '../stores/catalog';
+import { catalog, fetchMod, loadMods, loadPacks, type ContentItem, type ModRow, type PackRow } from '../stores/catalog';
 import { ensureAdult, isAdultVerified } from '../stores/adult';
 import { can } from '../stores/session';
 
@@ -23,7 +23,8 @@ type EntryState = {
   required?: boolean;
   name: string;
   slots: Slot[];
-  items: ContentItem[];
+  items?: ContentItem[];
+  request?: symbol;
 };
 type ReleaseRow = {
   id: string;
@@ -32,6 +33,8 @@ type ReleaseRow = {
   revokedAt?: string | null;
 };
 
+const ContentFileList = defineAsyncComponent(() => import('../components/ContentFileList.vue'));
+const detailRequest = useLatestRequest();
 const route = useRoute();
 const router = useRouter();
 const query = ref('');
@@ -54,6 +57,7 @@ const progress = ref({ active: false, percent: 0, label: '' });
 const upload = reactive({ modId: '', slotId: '', name: '', description: '', r18: false });
 
 const writable = computed(() => can('pack.publish'));
+const modsById = computed(() => new Map(catalog.mods.map((mod) => [mod.id, mod])));
 const currentId = computed(() => (creating.value ? '' : String(route.params.id || pack.value?.id || '')));
 const filteredPacks = computed(() => {
   const needle = query.value.trim().toLowerCase();
@@ -80,7 +84,7 @@ const addModOptions = computed(() => {
 const selectedCount = computed(() => Object.values(picked).reduce((sum, slots) => sum + Object.values(slots).reduce((inner, ids) => inner + ids.length, 0), 0));
 
 function versionsOf(modId: string) {
-  return catalog.mods.find((item) => item.id === modId)?.versions || [];
+  return modsById.value.get(modId)?.versions || [];
 }
 
 function sideHint(side?: string) {
@@ -91,7 +95,7 @@ function sideHint(side?: string) {
 
 function entrySide(entry: EntryState) {
   const ver = versionsOf(entry.modId).find((item) => item.version === entry.version);
-  return sideHint(ver?.installSide || catalog.mods.find((item) => item.id === entry.modId)?.installSide);
+  return sideHint(ver?.installSide || modsById.value.get(entry.modId)?.installSide);
 }
 
 function contentCount(entry: EntryState) {
@@ -119,11 +123,8 @@ function packEntries() {
   });
 }
 
-async function hydrateEntry(modId: string, version: string, required: boolean | undefined, contents?: Record<string, string[]>) {
-  const mod = catalog.mods.find((item) => item.id === modId) || await api<ModRow>(`/api/v1/mods/${encodeURIComponent(modId)}`);
-  const listed = (mod.contentSlots || []).length
-    ? await api<{ contents: ContentItem[] }>(`/api/v1/mods/${encodeURIComponent(modId)}/contents`)
-    : { contents: [] as ContentItem[] };
+function hydrateEntry(mod: ModRow, version: string, required: boolean | undefined, contents?: Record<string, string[]>): EntryState {
+  const modId = mod.id;
   picked[modId] = {};
   for (const slot of mod.contentSlots || []) {
     picked[modId][slot.id] = (contents?.[slot.id] || []).slice();
@@ -136,27 +137,82 @@ async function hydrateEntry(modId: string, version: string, required: boolean | 
     required,
     name: mod.name || modId,
     slots: mod.contentSlots || [],
-    items: listed.contents || []
-  } as EntryState;
+    items: mod.contents
+  };
+}
+
+// All slots of one mod share a single list, requested on first expansion.
+async function loadItems(entry: EntryState, force = false) {
+  if (!force && (entry.items || entry.request)) return;
+  const signal = detailRequest.signal;
+  const request = Symbol();
+  entry.request = request;
+  try {
+    const data = await api<{ contents: ContentItem[] }>(`/api/v1/mods/${encodeURIComponent(entry.modId)}/contents`, { signal });
+    if (signal.aborted || request !== entry.request) return;
+    entry.items = data.contents || [];
+    return true;
+  } catch (error) {
+    if (!signal.aborted && request === entry.request) fail(error);
+  } finally {
+    if (request === entry.request) entry.request = undefined;
+  }
+}
+
+function toggleSlot(entry: EntryState, slotId: string) {
+  const key = `${entry.modId}:${slotId}`;
+  openSlots[key] = !openSlots[key];
+  if (openSlots[key]) void loadItems(entry);
+}
+
+function clearPack() {
+  pack.value = null;
+  packName.value = '';
+  packGame.value = '';
+  entries.value = [];
+  releases.value = [];
+  selectedRelease.value = '';
+  showAddMod.value = false;
+  progress.value.active = false;
+  for (const key of Object.keys(picked)) delete picked[key];
+  for (const key of Object.keys(openSlots)) delete openSlots[key];
+  for (const key of Object.keys(openMods)) delete openMods[key];
+}
+
+let modsReady = false;
+async function ensureMods() {
+  if (!modsReady) modsReady = Boolean(await loadMods({ silent: true }));
+  return modsReady;
 }
 
 async function loadPack(id: string) {
-  const detail = await api<{ pack: PackRow }>(`/api/v1/packs/${encodeURIComponent(id)}`);
-  pack.value = detail.pack;
-  packName.value = detail.pack.name || '';
-  packGame.value = detail.pack.gameVersion || '';
-  const next: EntryState[] = [];
-  for (const entry of detail.pack.entries || []) {
-    next.push(await hydrateEntry(entry.modId, entry.version, entry.required, entry.contents));
-  }
-  entries.value = next;
-  const listed = await api<{ releases: ReleaseRow[] }>(`/api/v1/packs/${encodeURIComponent(id)}/releases`);
-  releases.value = listed.releases || [];
-  selectedRelease.value = detail.pack.latestReleaseId || releases.value.find((item) => !item.revokedAt)?.id || '';
-  const firstSlot = next.find((entry) => entry.slots.length);
-  if (firstSlot) {
-    upload.modId = firstSlot.modId;
-    upload.slotId = firstSlot.slots[0]?.id || '';
+  const signal = detailRequest.begin();
+  const url = `/api/v1/packs/${encodeURIComponent(id)}`;
+  try {
+    const [detail, listed, ready] = await Promise.all([
+      api<{ pack: PackRow }>(url, { signal }),
+      api<{ releases: ReleaseRow[] }>(`${url}/releases`, { signal }).catch((error) => {
+        if (!signal.aborted) fail(error);
+        return { releases: [] };
+      }),
+      ensureMods()
+    ]);
+    if (signal.aborted || !ready) return;
+    const source = detail.pack.entries || [];
+    const mods = await Promise.all(source.map(({ modId }) => modsById.value.get(modId) || fetchMod(modId, signal)));
+    if (signal.aborted) return;
+    clearPack();
+    pack.value = detail.pack;
+    packName.value = detail.pack.name || '';
+    packGame.value = detail.pack.gameVersion || '';
+    entries.value = source.map((entry, index) => hydrateEntry(mods[index], entry.version, entry.required, entry.contents));
+    releases.value = listed.releases || [];
+    selectedRelease.value = detail.pack.latestReleaseId || releases.value.find((item) => !item.revokedAt)?.id || '';
+    for (const entry of entries.value) {
+      if (contentCount(entry)) void loadItems(entry);
+    }
+  } catch (error) {
+    if (!signal.aborted) fail(error);
   }
 }
 
@@ -168,23 +224,22 @@ async function selectPack(id: string) {
 }
 
 function startCreate() {
+  detailRequest.begin();
+  clearPack();
   creating.value = true;
-  pack.value = null;
-  packName.value = '';
   packGame.value = '3.5.0';
-  entries.value = [];
-  releases.value = [];
-  selectedRelease.value = '';
+  void ensureMods();
   showAddMod.value = true;
   if (route.params.id) router.push('/packs');
 }
 
-async function addMod(value: string) {
+function addMod(value: string) {
   const at = value.lastIndexOf('@');
   const modId = value.slice(0, at);
   const version = value.slice(at + 1);
-  if (!modId || entries.value.some((entry) => entry.modId === modId)) return;
-  entries.value.push(await hydrateEntry(modId, version, true));
+  const mod = modsById.value.get(modId);
+  if (!mod || entries.value.some((entry) => entry.modId === modId)) return;
+  entries.value.push(hydrateEntry(mod, version, true));
   showAddMod.value = false;
   addModFilter.value = '';
 }
@@ -196,10 +251,14 @@ function removeMod(modId: string) {
 
 async function toggle(modId: string, slotId: string, contentId: string) {
   const entry = entries.value.find((item) => item.modId === modId);
-  const item = entry?.items.find((row) => row.id === contentId);
+  if (!entry) return;
+  const item = entry.items?.find((row) => row.id === contentId);
   if (item?.r18 && !isAdultVerified()) {
-    if (!await ensureAdult()) return;
-    await loadPack(currentId.value);
+    const signal = detailRequest.signal;
+    if (!await ensureAdult() || signal.aborted) return;
+    for (const row of entries.value) {
+      if (row.request || row.items?.some((content) => content.redacted)) void loadItems(row, true);
+    }
   }
   picked[modId] = picked[modId] || {};
   const current = picked[modId][slotId] || [];
@@ -231,16 +290,20 @@ async function submitContents(list: FileList | null, input?: HTMLInputElement, m
       name: upload.name,
       description: upload.description,
       r18: upload.r18,
-      onProgress: trackBatch
+      onProgress: (event) => {
+        if (entries.value.includes(entry)) trackBatch(event);
+      }
     });
+    if (!entries.value.includes(entry) || detailRequest.signal.aborted) return;
     upload.name = '';
     upload.description = '';
     upload.r18 = false;
     progress.value = { active: false, percent: 100, label: '' };
     if (!result.created.length) throw new Error(result.errors.map((item) => t('content.batchFail', { name: item.name, error: item.message })).join('\n') || t('mod.needZip'));
     ok(result.created, result.errors.length ? t('content.batchPartial', { ok: result.created.length, fail: result.errors.length }) : t('content.uploadedN', { n: result.created.length }));
-    if (currentId.value) await loadPack(currentId.value);
-    for (const item of result.created) toggle(entry.modId, slot, item.id);
+    if (await loadItems(entry, true) && entries.value.includes(entry)) {
+      for (const item of result.created) await toggle(entry.modId, slot, item.id);
+    }
   } catch (error) {
     progress.value.active = false;
     fail(error);
@@ -251,12 +314,17 @@ async function submitContents(list: FileList | null, input?: HTMLInputElement, m
 }
 
 async function save(publish = false) {
+  const signal = detailRequest.signal;
   try {
     const chosen = packEntries();
     if (!chosen.length) throw new Error(t('pack.needMod'));
     const body: Record<string, unknown> = { name: packName.value, gameVersion: packGame.value, entries: chosen };
     if (currentId.value) body.id = currentId.value;
     const saved = await api<PackRow>('/api/v1/packs', { method: 'POST', body: JSON.stringify(body) });
+    if (signal.aborted) {
+      if (!detailRequest.signal.aborted) await loadPacks({ silent: true, force: true });
+      return;
+    }
     pack.value = saved;
     creating.value = false;
     if (publish) {
@@ -268,77 +336,63 @@ async function save(publish = false) {
     } else {
       ok(saved, t('content.saved'));
     }
-    await loadPacks({ silent: true });
-    await selectPack(saved.id);
+    await loadPacks({ silent: true, force: true });
+    if (!signal.aborted) await selectPack(saved.id);
   } catch (error) {
     fail(error);
   }
 }
 
 async function revokeRelease() {
+  const signal = detailRequest.signal;
   try {
     if (!currentId.value || !selectedRelease.value) return;
     const token = await confirmAction('release.revoke', t('pack.confirmRevoke'));
+    if (signal.aborted) return;
     const result = await api(`/api/v1/packs/${encodeURIComponent(currentId.value)}/releases/${encodeURIComponent(selectedRelease.value)}/revoke`, {
       method: 'POST',
       body: JSON.stringify({ reason: releaseReason.value || 'revoke', confirmToken: token })
     });
     ok(result, t('pack.revoked'));
-    await loadPack(currentId.value);
-    await loadPacks({ silent: true });
+    await Promise.all([loadPacks({ silent: true, force: true }), !signal.aborted && loadPack(currentId.value)]);
   } catch (error) {
     fail(error);
   }
 }
 
 async function rollbackRelease() {
+  const signal = detailRequest.signal;
   try {
     if (!currentId.value || !selectedRelease.value) return;
     const token = await confirmAction('pack.rollback', t('pack.confirmRollback'));
+    if (signal.aborted) return;
     const result = await api(`/api/v1/packs/${encodeURIComponent(currentId.value)}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ releaseId: selectedRelease.value, reason: releaseReason.value || 'rollback', confirmToken: token })
     });
     ok(result, t('pack.rolled'));
-    await loadPacks({ silent: true });
-    await loadPack(currentId.value);
+    await Promise.all([loadPacks({ silent: true, force: true }), !signal.aborted && loadPack(currentId.value)]);
   } catch (error) {
     fail(error);
   }
 }
 
-watch(() => route.params.id, async (id) => {
-  if (!id) {
-    if (!creating.value) {
-      pack.value = null;
-      entries.value = [];
-      releases.value = [];
-    }
-    return;
-  }
+watch(() => route.params.id, (id) => {
+  if (!id && creating.value) return;
   creating.value = false;
-  try {
-    await loadPack(String(id));
-  } catch (error) {
-    fail(error);
-  }
-});
-
-onMounted(async () => {
-  await Promise.all([loadMods({ silent: true }), loadPacks({ silent: true })]);
-  const id = String(route.params.id || '');
-  if (id) {
-    try { await loadPack(id); } catch (error) { fail(error); }
-  }
-});
+  clearPack();
+  if (id) void loadPack(String(id));
+  else detailRequest.cancel();
+}, { immediate: true });
+void loadPacks({ silent: true });
 </script>
 
 <template>
   <div :data-lang="i18n.lang">
     <HierarchyShell :empty="!creating && !currentId" :empty-text="t('pack.emptySelect')">
       <template #toolbar>
-        <input v-model="query" class="input" :placeholder="t('pack.search')">
-        <button v-if="writable" type="button" class="btn-primary shrink-0 px-3" :title="t('pack.new')" @click="startCreate">
+        <input v-model="query" type="search" class="input" :aria-label="t('pack.search')" :placeholder="t('pack.search')">
+        <button v-if="writable" type="button" class="btn-primary shrink-0 px-3" :aria-label="t('pack.new')" :title="t('pack.new')" @click="startCreate">
           <Plus :size="16" />
         </button>
       </template>
@@ -421,7 +475,7 @@ onMounted(async () => {
               <div v-if="openMods[entry.modId]" class="ml-8 mt-3 space-y-4 border-l border-gray-100 pl-4 dark:border-gray-800">
                 <p v-if="!entry.slots.length" class="text-theme-xs text-gray-500">{{ t('pack.frameworkOnly') }}</p>
                 <div v-for="slot in entry.slots" :key="slot.id">
-                  <button type="button" class="mb-2 flex items-center gap-1 text-sm font-medium text-gray-700 dark:text-white/80" @click="openSlots[`${entry.modId}:${slot.id}`] = !openSlots[`${entry.modId}:${slot.id}`]">
+                  <button type="button" class="mb-2 flex items-center gap-1 text-sm font-medium text-gray-700 dark:text-white/80" @click="toggleSlot(entry, slot.id)">
                     <ChevronDown v-if="openSlots[`${entry.modId}:${slot.id}`]" :size="14" />
                     <ChevronRight v-else :size="14" />
                     {{ slot.label || slot.path }}
@@ -429,11 +483,11 @@ onMounted(async () => {
                   </button>
                   <div v-if="openSlots[`${entry.modId}:${slot.id}`]" class="space-y-3">
                     <ContentFileList
-                      :items="entry.items.filter((item) => item.slotId === slot.id)"
+                      :items="entry.items?.filter((item) => item.slotId === slot.id) || []"
                       :selectable="writable"
                       :selected-ids="picked[entry.modId]?.[slot.id] || []"
                       @toggle="toggle(entry.modId, slot.id, $event)"
-                      @changed="currentId && loadPack(currentId)"
+                      @changed="loadItems(entry, true)"
                     />
                     <template v-if="writable">
                       <label class="mb-1 flex items-center gap-2 text-theme-xs text-gray-500"><input v-model="license" type="checkbox"><span>{{ t('mod.license') }}</span></label>

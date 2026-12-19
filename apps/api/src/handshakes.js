@@ -1,3 +1,4 @@
+import { normalizeArtifactFingerprint } from './protocol.js';
 import { id, now } from './util.js';
 
 const TTL_MS = 120_000;
@@ -29,7 +30,7 @@ export function sanitizeHello(hello) {
     packId: String(hello.packId || '').slice(0, 128),
     packVersion: Number.isFinite(Number(hello.packVersion)) ? Number(hello.packVersion) : 0,
     keyId: String(hello.keyId || '').slice(0, 128),
-    artifactFingerprint: String(hello.artifactFingerprint || '').slice(0, 4096),
+    artifactFingerprint: normalizeArtifactFingerprint(hello.artifactFingerprint),
     sessionId: String(hello.sessionId || '').slice(0, 64),
     syncing: Boolean(hello.syncing)
   };

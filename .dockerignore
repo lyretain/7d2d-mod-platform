@@ -1,0 +1,26 @@
+# Only send runtime sources and web build inputs to the builder.
+**
+!package.json
+!project-versions.json
+!apps/api/src/**
+!apps/launcher/src/layout.js
+!apps/launcher/src/version.js
+!apps/updater/src/**
+!apps/web/package.json
+!apps/web/package-lock.json
+!apps/web/index.html
+!apps/web/*.ts
+!apps/web/tsconfig*.json
+!apps/web/src/**
+!apps/web/public/**
+!docs/USER*.md
+
+# Apply even under allowed source directories.
+**/node_modules
+**/dist
+**/data
+**/.env*
+**/*.log
+**/*.bak
+**/*.key
+**/*.pem

@@ -3,6 +3,7 @@ import { Download } from 'lucide-vue-next';
 import { computed, onMounted, ref } from 'vue';
 import { api } from '../api/client';
 import AppFooter from '../components/AppFooter.vue';
+import BrandMark from '../components/BrandMark.vue';
 import GitHubRepoLink from '../components/GitHubRepoLink.vue';
 import LangSwitch from '../components/LangSwitch.vue';
 import UiCard from '../components/UiCard.vue';
@@ -44,7 +45,7 @@ const client = computed(() => payload.value.plugins?.find((item) => item.id === 
 const server = computed(() => payload.value.plugins?.find((item) => item.id === 'mod-platform-server') || null);
 const gameLabel = computed(() => {
   void i18n.lang;
-  return t('about.game', { v: payload.value.gameVersion || '3.2.0' });
+  return t('about.game', { v: payload.value.gameVersion || '3.5.0' });
 });
 
 onMounted(async () => {
@@ -68,12 +69,11 @@ function shaLabel(value?: string) {
   <component :is="session.user ? AdminLayout : 'div'" :class="session.user ? '' : 'min-h-screen bg-white dark:bg-gray-900'">
     <div v-if="!session.user" class="border-b border-gray-200 px-4 py-3 dark:border-gray-800 md:px-8">
       <div class="mx-auto flex max-w-5xl items-center justify-between gap-3">
-        <router-link to="/about" class="min-w-0">
-          <strong class="block text-lg text-brand-500">{{ t('nav.brand') }}</strong>
-          <span class="text-theme-xs text-gray-500">{{ t('nav.sub') }}</span>
+        <router-link to="/about" class="min-w-0" aria-label="Hordepin">
+          <BrandMark class="hidden sm:inline-flex" /><BrandMark compact class="sm:hidden" />
         </router-link>
         <div class="flex items-center gap-2">
-          <GitHubRepoLink :labeled="false" :size="18" />
+          <GitHubRepoLink :labeled="false" :size="18" class="hidden md:inline-flex" />
           <LangSwitch />
           <a href="/guide" class="btn-secondary hidden sm:inline-flex">{{ t('guide') }}</a>
           <router-link to="/signin" class="btn-primary">{{ t('about.signin') }}</router-link>
@@ -94,7 +94,7 @@ function shaLabel(value?: string) {
             { key: 'client', item: client, title: t('about.client'), path: t('about.clientPath') },
             { key: 'server', item: server, title: t('about.server'), path: t('about.serverPath') },
             { key: 'launcher', item: payload.launcher, title: t('about.launcher'), path: t('about.launcherHint') }
-          ]" :key="card.key" class="flex flex-col rounded-xl border border-gray-200 p-4 dark:border-gray-800">
+          ]" :key="card.key" class="flex min-w-0 flex-col rounded-xl border border-gray-200 p-4 wrap-anywhere dark:border-gray-800">
             <h3 class="font-medium text-gray-800 dark:text-white/90">{{ card.title }}</h3>
             <p v-if="card.item?.version" class="mt-1 text-sm text-gray-500">{{ t('about.version', { v: card.item.version }) }} · {{ prettyBytes(card.item.size) }}</p>
             <p v-else class="mt-1 text-sm text-gray-500">{{ loaded ? t('about.unavailable') : '…' }}</p>

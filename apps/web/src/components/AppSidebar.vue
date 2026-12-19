@@ -1,71 +1,52 @@
 <script setup lang="ts">
-import { Boxes, CircleHelp, LayoutGrid, Package, Server, Settings, Store, UserRound } from 'lucide-vue-next';
+import { Boxes, BookOpen, Download, Package, Server, Activity, LayoutGrid, UserRound, X } from 'lucide-vue-next';
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { useSidebar } from '../composables/useSidebar';
 import { i18n, t } from '../i18n';
 import { can, roleLabel, session } from '../stores/session';
-import GitHubRepoLink from './GitHubRepoLink.vue';
+import BrandMark from './BrandMark.vue';
+import { sections } from '../router/sections';
 
 const route = useRoute();
-const { isExpanded, isHovered, isMobileOpen, setIsHovered } = useSidebar();
-const wide = computed(() => isExpanded.value || isHovered.value || isMobileOpen.value);
-
-const items = computed(() => {
-  void i18n.lang;
-  return [
-    { path: '/workshop', name: t('nav.workshop'), icon: Store, show: true },
-    { path: '/mods', name: t('nav.mods'), icon: Package, show: can('catalog.write') },
-    { path: '/packs', name: t('nav.packs'), icon: Boxes, show: true },
-    { path: '/servers', name: t('nav.servers'), icon: Server, show: true },
-    { path: '/ops', name: t('nav.ops'), icon: Settings, show: can('ops.read') },
-    { path: '/account', name: t('nav.account'), icon: UserRound, show: true },
-    { path: '/about', name: t('nav.about'), icon: CircleHelp, show: true }
-  ].filter((item) => item.show);
-});
-
-function active(path: string) {
-  return route.path === path || (path !== '/' && route.path.startsWith(`${path}/`));
-}
+const { wide, isMobileOpen, isDesktop, close } = useSidebar();
+const icons = { workshop: LayoutGrid, mods: Package, packs: Boxes, servers: Server, ops: Activity, account: UserRound };
+const groups = computed(() => ['library', 'manage'].map(group => ({
+  group,
+  items: sections.filter(item => item.group === group && (!('perm' in item) || can(item.perm)))
+})));
 </script>
 
 <template>
-  <aside
-    class="fixed top-0 left-0 z-99999 mt-0 flex h-screen flex-col border-r border-gray-200 bg-white px-5 text-gray-900 transition-all duration-300 dark:border-gray-800 dark:bg-gray-900"
-    :class="{
-      'lg:w-[290px]': wide,
-      'lg:w-[90px]': !wide,
-      'w-[290px] translate-x-0': isMobileOpen,
-      '-translate-x-full': !isMobileOpen,
-      'lg:translate-x-0': true
-    }"
-    @mouseenter="!isExpanded && setIsHovered(true)"
-    @mouseleave="setIsHovered(false)"
-  >
-    <div class="flex py-8" :class="wide ? 'justify-start' : 'lg:justify-center'">
-      <router-link to="/workshop" class="min-w-0">
-        <div v-if="wide">
-          <strong class="block text-lg text-brand-500">{{ t('nav.brand') }}</strong>
-          <span class="text-theme-xs text-gray-500">{{ t('nav.sub') }}</span>
-        </div>
-        <LayoutGrid v-else class="text-brand-500" :size="28" />
-      </router-link>
+  <aside v-if="isDesktop || isMobileOpen" id="workspace-nav" class="workspace-nav"
+    :role="isMobileOpen ? 'dialog' : undefined" :aria-modal="isMobileOpen || undefined"
+    :aria-label="t('nav.menu')" @keydown.esc="close">
+    <div class="flex h-20 shrink-0 items-center justify-between" :class="wide ? 'pl-2' : 'px-2'">
+      <router-link to="/workshop" aria-label="Hordepin" class="flex" @click="close"><BrandMark :compact="!wide" /></router-link>
+      <button v-if="isMobileOpen" id="nav-close" class="icon-button" :aria-label="t('nav.close')" @click="close"><X :size="18"/></button>
     </div>
-    <nav class="no-scrollbar flex-1 overflow-y-auto">
-      <ul class="flex flex-col gap-2">
-        <li v-for="item in items" :key="item.path">
-          <router-link :to="item.path" class="menu-item group" :class="active(item.path) ? 'menu-item-active' : 'menu-item-inactive'">
-            <component :is="item.icon" class="size-5 shrink-0" :class="active(item.path) ? 'menu-item-icon-active' : 'menu-item-icon-inactive'" />
-            <span v-if="wide" class="menu-item-text">{{ item.name }}</span>
-          </router-link>
-        </li>
-      </ul>
+    <nav class="flex-1 overflow-y-auto">
+      <div v-for="{ group, items } in groups" :key="group" class="mb-6 space-y-1">
+        <p v-if="wide" class="px-3 pt-2 pb-1.5 text-xs font-medium tracking-wider text-gray-500">{{ t(`nav.${group}`) }}</p>
+        <router-link v-for="item in items" :key="item.id" :to="`/${item.id}`"
+          :aria-current="route.name === item.id ? 'page' : undefined" :title="t(`nav.${item.id}`)"
+          :aria-label="t(`nav.${item.id}`)" class="menu-item" :class="route.name === item.id ? 'menu-item-active' : 'menu-item-inactive'" @click="close">
+          <component :is="icons[item.id]" :size="18" aria-hidden="true"/>
+          <span v-if="wide">{{ t(`nav.${item.id}`) }}</span>
+        </router-link>
+      </div>
+      <div class="space-y-1 border-t border-gray-800 pt-4">
+        <router-link to="/about" class="menu-item" :class="route.path === '/about' ? 'menu-item-active' : 'menu-item-inactive'" :title="t('about.downloads')" :aria-label="t('about.downloads')" @click="close">
+          <Download :size="18"/><span v-if="wide">{{ t('about.downloads') }}</span>
+        </router-link>
+        <a :href="`/guide?lang=${i18n.lang}`" class="menu-item menu-item-inactive" :title="t('guide')" :aria-label="t('guide')">
+          <BookOpen :size="18"/><span v-if="wide">{{ t('guide') }}</span>
+        </a>
+      </div>
     </nav>
-    <div class="mb-4" :class="wide ? '' : 'lg:flex lg:justify-center'">
-      <GitHubRepoLink :labeled="wide" class="text-theme-xs" />
-    </div>
-    <div v-if="wide && session.user" class="mb-6 rounded-xl border border-gray-200 p-3 text-theme-xs text-gray-500 dark:border-gray-800">
-      {{ session.user.username }} · {{ roleLabel(session.user.role) }}
-    </div>
+    <router-link v-if="session.user" to="/account" class="flex items-center gap-3 border-t border-gray-800 px-1.5 py-5" :aria-label="t('nav.account')" @click="close">
+      <span class="grid size-9 shrink-0 place-items-center rounded-full bg-brand-500/15 font-semibold text-brand-400">{{ session.user.username.slice(0,1).toUpperCase() }}</span>
+      <span v-if="wide" class="min-w-0"><strong class="block truncate text-sm">{{ session.user.username }}</strong><span class="text-xs text-gray-400">{{ roleLabel(session.user.role) }}</span></span>
+    </router-link>
   </aside>
 </template>

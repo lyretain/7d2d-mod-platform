@@ -25,8 +25,9 @@ public sealed class ModPlatformClientPlugin : IModApi
     static DateTime nextHandshakeSkipLog;
     static bool reconnectAttempted;
     static bool wasClient;
-    static bool syncBusy;
-    static bool syncReady;
+    static volatile bool syncBusy;
+    static volatile bool syncReady;
+    static volatile bool restartRequired;
     static string syncedAddress;
     static DateTime nextSyncAttempt;
     static DateTime nextRefresh;
@@ -38,14 +39,15 @@ public sealed class ModPlatformClientPlugin : IModApi
 
     static ModPlatformClientPlugin()
     {
-        try { PackSync.ApplyPending(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "7DaysToDie", "Mods")); } catch { }
+        try { PackSync.ApplyPending(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "7DaysToDie", "Mods"), "client"); } catch { }
     }
 
     public void InitMod(Mod modInstance)
     {
         try { modsDirectory = Path.Combine(GameIO.GetUserGameDataDir(), "Mods"); }
         catch { modsDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "7DaysToDie", "Mods"); }
-        PackSync.ApplyPending(modsDirectory);
+        PackSync.ApplyPending(modsDirectory, "client");
+        restartRequired = PackSync.RequiresRestartAfterRecovery(modsDirectory);
         var directory = PluginPaths.FindDirectory(
             "client.config.json",
             modInstance != null ? modInstance.Path : null,
@@ -67,6 +69,7 @@ public sealed class ModPlatformClientPlugin : IModApi
 
     internal static string PackStatusText()
     {
+        if (restartRequired) return Loc("xuiModPlatformRestartTitle");
         if (syncProgress != null) return SyncUiStatus();
         if (!string.IsNullOrEmpty(syncProgressText)) return syncProgressText;
         var state = LocalState.ReadPackState(modsDirectory);
@@ -169,8 +172,18 @@ public sealed class ModPlatformClientPlugin : IModApi
     {
         var directory = Path.GetDirectoryName(file);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-        using (var stream = File.Create(file))
-            new DataContractJsonSerializer(typeof(ClientConfig)).WriteObject(stream, value);
+        var temporary = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = File.Create(temporary))
+                new DataContractJsonSerializer(typeof(ClientConfig)).WriteObject(stream, value);
+            if (File.Exists(file)) File.Replace(temporary, file, null);
+            else File.Move(temporary, file);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
     }
 
     static void ApplyRuntime(bool fromUi)
@@ -209,6 +222,7 @@ public sealed class ModPlatformClientPlugin : IModApi
 
     static void OnGameStartDone(ref ModEvents.SGameStartDoneData data)
     {
+        if (restartRequired && config.ShouldRestart) QueueRestartPrompt();
         TrySyncPack();
         TrySendHandshake();
     }
@@ -216,7 +230,7 @@ public sealed class ModPlatformClientPlugin : IModApi
     static void OnGameUpdate(ref ModEvents.SGameUpdateData data)
     {
         try { if (ConnectionManager.Instance != null && ConnectionManager.Instance.IsClient) wasClient = true; } catch { }
-        TryAutoReconnect();
+        if (!restartRequired) TryAutoReconnect();
         TrySyncPack();
         TrySendHandshake();
         TryShowRestartPrompt();
@@ -225,7 +239,7 @@ public sealed class ModPlatformClientPlugin : IModApi
 
     static void TrySyncPack()
     {
-        if (platform == null || config == null || !config.ShouldSync || syncBusy) return;
+        if (platform == null || config == null || !config.ShouldSync || syncBusy || restartRequired) return;
         var address = CurrentServerAddress();
         if (string.IsNullOrEmpty(address)) return;
         var sameServer = syncReady && string.Equals(syncedAddress, address, StringComparison.OrdinalIgnoreCase);
@@ -248,34 +262,33 @@ public sealed class ModPlatformClientPlugin : IModApi
             if (resolved.Handshake != null && resolved.Handshake.DistributionPaused)
                 throw new InvalidOperationException("Mod distribution is paused.");
             var manifest = await platform.GetLatestPackAsync(resolved.PackId, CancellationToken.None).ConfigureAwait(false);
+            if (resolved.PackVersion.HasValue && resolved.PackVersion.Value != manifest.PackVersion)
+                throw new InvalidDataException("Resolved pack version differs from the signed manifest.");
             if (!silentRefresh)
             {
                 syncProgress = new PackSyncProgress { Phase = "start", PackFiles = manifest == null || manifest.Mods == null ? 0 : manifest.Mods.Count };
                 syncProgressText = Loc("xuiModPlatformDownloading");
             }
             var result = await PackSync.SyncAsync(modsDirectory, config.BaseUrl, manifest, CancellationToken.None, silentRefresh ? (Action<PackSyncProgress>)null : OnPackSyncProgress, "client").ConfigureAwait(false);
-            if (result.Changed) Log.Out("[ModPlatform] Client pack sync " + manifest.PackId + " v" + manifest.PackVersion + " installed=" + result.Installed + " updated=" + result.Updated + " unchanged=" + result.Unchanged);
+            if (result.Pending) Log.Warning("[ModPlatform] Pack update deferred; previous installation retained.");
+            else if (result.Changed) Log.Out("[ModPlatform] Client pack sync " + manifest.PackId + " v" + manifest.PackVersion + " installed=" + result.Installed + " updated=" + result.Updated + " unchanged=" + result.Unchanged);
             else Log.Out("[ModPlatform] Client pack already current " + manifest.PackId + " v" + manifest.PackVersion);
             syncedAddress = address;
-            syncReady = true;
+            restartRequired = result.RequiresRestart;
+            syncReady = !restartRequired;
             nextRefresh = DateTime.UtcNow.AddSeconds(60);
-            if (!silentRefresh) handshakeSent = false;
+            if (!silentRefresh || result.Changed || result.Pending) handshakeSent = false;
             if (result.RequiresRestart)
             {
                 LocalState.WriteReconnect(modsDirectory, address);
                 Log.Warning("[ModPlatform] " + (result.Message ?? "Restart the game to load the new pack."));
                 if (config.ShouldRestart) QueueRestartPrompt();
-                else syncReady = false;
             }
-            else if (!silentRefresh || result.Changed)
-            {
-                TrySendHandshake();
-            }
-            Ignore(SendAsync(result.Changed ? "pack_sync_ok" : "pack_sync_current", null));
+            Ignore(SendAsync(result.Pending ? "pack_sync_pending" : result.Changed ? "pack_sync_ok" : "pack_sync_current", null));
         }
         catch (Exception error)
         {
-            if (!silentRefresh) syncReady = false;
+            syncReady = false;
             syncProgressText = null;
             syncProgress = null;
             Log.Warning("[ModPlatform] Client pack sync failed: " + error.Message);
@@ -399,7 +412,8 @@ public sealed class ModPlatformClientPlugin : IModApi
             LogHandshakeSkip("no server id or address");
             return;
         }
-        if (config != null && config.ShouldSync && !syncReady)
+        if (restartRequired || syncBusy || (config != null && config.ShouldSync &&
+            (!syncReady || !string.Equals(syncedAddress, address, StringComparison.OrdinalIgnoreCase))))
         {
             LogHandshakeSkip("waiting for pack sync");
             return;

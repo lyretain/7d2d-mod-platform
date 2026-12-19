@@ -1,46 +1,40 @@
-import { computed, inject, onMounted, onUnmounted, provide, ref, type InjectionKey, type Ref } from 'vue';
+import { computed, inject, nextTick, onScopeDispose, provide, ref, watch, type InjectionKey } from 'vue';
+import { useRoute } from 'vue-router';
 
-type SidebarContext = {
-  isExpanded: Ref<boolean>;
-  isMobileOpen: Ref<boolean>;
-  isHovered: Ref<boolean>;
-  toggleSidebar: () => void;
-  toggleMobileSidebar: () => void;
-  setIsHovered: (value: boolean) => void;
-};
-
+type SidebarContext = ReturnType<typeof useSidebarProvider>;
 const key: InjectionKey<SidebarContext> = Symbol('sidebar');
 
 export function useSidebarProvider() {
-  const isExpanded = ref(true);
+  const route = useRoute();
+  const isExpanded = ref(localStorage.getItem('hordepin.compact') !== '1');
   const isMobileOpen = ref(false);
-  const isMobile = ref(false);
-  const isHovered = ref(false);
-
-  const handleResize = () => {
-    isMobile.value = window.innerWidth < 1024;
-    if (!isMobile.value) isMobileOpen.value = false;
-  };
-
-  onMounted(() => {
-    handleResize();
-    window.addEventListener('resize', handleResize);
+  const desktop = window.matchMedia('(min-width: 1024px)');
+  const isDesktop = ref(desktop.matches);
+  function close() { isMobileOpen.value = false; }
+  function onBreakpoint() {
+    isDesktop.value = desktop.matches;
+    close();
+  }
+  desktop.addEventListener('change', onBreakpoint);
+  onScopeDispose(() => desktop.removeEventListener('change', onBreakpoint));
+  watch(() => route.fullPath, close);
+  watch(isMobileOpen, async (open) => {
+    await nextTick();
+    document.getElementById(open ? 'nav-close' : 'nav-trigger')?.focus({ preventScroll: true });
   });
-  onUnmounted(() => window.removeEventListener('resize', handleResize));
 
-  const context: SidebarContext = {
-    isExpanded: computed(() => (isMobile.value ? false : isExpanded.value)) as Ref<boolean>,
+  const context = {
+    isDesktop,
+    wide: computed(() => !isDesktop.value || isExpanded.value),
+    expanded: computed(() => isDesktop.value ? isExpanded.value : isMobileOpen.value),
     isMobileOpen,
-    isHovered,
+    close,
     toggleSidebar() {
-      if (isMobile.value) isMobileOpen.value = !isMobileOpen.value;
-      else isExpanded.value = !isExpanded.value;
-    },
-    toggleMobileSidebar() {
-      isMobileOpen.value = !isMobileOpen.value;
-    },
-    setIsHovered(value: boolean) {
-      isHovered.value = value;
+      if (!isDesktop.value) isMobileOpen.value = !isMobileOpen.value;
+      else {
+        isExpanded.value = !isExpanded.value;
+        localStorage.setItem('hordepin.compact', isExpanded.value ? '0' : '1');
+      }
     }
   };
   provide(key, context);

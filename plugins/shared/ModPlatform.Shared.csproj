@@ -3,5 +3,16 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" GeneratePathProperty="true" />
+    <None Include="$(PkgBouncyCastle_Cryptography)/LICENSE.md" Link="BouncyCastle.Cryptography.LICENSE.md"
+          CopyToOutputDirectory="PreserveNewest" Condition="'$(PkgBouncyCastle_Cryptography)' != ''" />
+    <Reference Include="Newtonsoft.Json" Condition="Exists('$(GameManagedDir)/Newtonsoft.Json.dll')">
+      <HintPath>$(GameManagedDir)/Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" Condition="!Exists('$(GameManagedDir)/Newtonsoft.Json.dll')" />
+  </ItemGroup>
 </Project>

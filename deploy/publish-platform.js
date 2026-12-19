@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
 import { PLATFORM_PLUGIN_MODS, platformPluginMod } from '../apps/api/src/protocol.js';
 import { DEFAULT_CHUNK_BYTES } from '../apps/api/src/artifact-upload.js';
+import { validateLauncherEntries, validateLauncherVersion } from '../apps/launcher/src/layout.js';
+import { LAUNCHER_VERSION } from '../apps/launcher/src/version.js';
 import { buildStoredZip, listZip } from '../apps/updater/src/zip.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -39,9 +41,9 @@ export async function zipPluginFolder(folder, rootName) {
   return buildStoredZip(files);
 }
 
-export function unzipStoredFiles(buffer) {
+export function unzipStoredFiles(buffer, entries = listZip(buffer)) {
   const files = {};
-  for (const entry of listZip(buffer)) {
+  for (const entry of entries) {
     if (entry.directory) continue;
     if (buffer.readUInt32LE(entry.localOffset) !== LOCAL) continue;
     const nameLength = buffer.readUInt16LE(entry.localOffset + 26);
@@ -57,7 +59,7 @@ export function pluginVersionFromFiles(files, rootName) {
   const raw = files[`${rootName}/plugin-version.json`];
   if (raw) {
     try {
-      const parsed = JSON.parse(Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw));
+      const parsed = JSON.parse(String(raw).replace(/^\uFEFF/, ''));
       if (parsed.pluginVersion) return String(parsed.pluginVersion);
     } catch {
       /* fall through */
@@ -381,12 +383,20 @@ export async function upsertPlatformPack(baseUrl, token, { packId, packName, gam
   return { pack, release };
 }
 
-async function findLauncherZip(outputDir, explicit) {
-  if (explicit) return explicit;
-  let names = [];
-  try { names = await readdir(path.resolve(outputDir)); } catch { return ''; }
-  const match = names.filter((name) => /^ModPlatformLauncher-.*-win32\.zip$/i.test(name)).sort().at(-1);
-  return match ? path.join(outputDir, match) : '';
+async function readLauncherZip({ outputDir, launcherZip }) {
+  const file = launcherZip || path.join(outputDir, `ModPlatformLauncher-${LAUNCHER_VERSION}-win32.zip`);
+  let zip;
+  try {
+    zip = await readFile(file);
+  } catch (error) {
+    if (!launcherZip && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const entries = listZip(zip);
+  validateLauncherEntries(entries);
+  const metadata = unzipStoredFiles(zip, entries.filter(({ name }) => name === 'package.json' || name === 'launcher-version.json'));
+  validateLauncherVersion(metadata['package.json'], metadata['launcher-version.json'], LAUNCHER_VERSION);
+  return { zip, fileName: path.basename(file) };
 }
 
 export async function packArtifacts(options) {
@@ -408,6 +418,7 @@ export async function packArtifacts(options) {
 
 export async function publishPlatform(options) {
   const packed = await packArtifacts(options);
+  const launcherZip = options.publishLauncher ? await readLauncherZip(options) : null;
   if (options.packOnly) return { packed, published: false, skipped: 'pack-only' };
   return publishContext.run(options, async () => {
     const target = resolvePublishTarget(options);
@@ -425,17 +436,15 @@ export async function publishPlatform(options) {
       uploaded.push({ id: spec.id, version: spec.version, sha256: spec.sha256, size: spec.zip.length, artifact, mod });
     }
     let launcher = null;
-    const launcherPath = await findLauncherZip(options.outputDir, options.launcherZip);
-    if (options.publishLauncher && launcherPath) {
-      const zip = await readFile(launcherPath);
+    if (launcherZip) {
+      const { zip, fileName } = launcherZip;
       const hash = sha256Buffer(zip);
-      const pkg = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
-      await uploadArtifact(options.baseUrl, token, zip, path.basename(launcherPath));
+      await uploadArtifact(options.baseUrl, token, zip, fileName);
       await approveReview(options.baseUrl, token, hash);
       launcher = await publishLauncher(options.baseUrl, token, {
         sha256: hash,
-        version: pkg.version,
-        fileName: path.basename(launcherPath),
+        version: LAUNCHER_VERSION,
+        fileName,
         notes: process.env.GITHUB_SHA ? `github:${process.env.GITHUB_SHA}` : 'ci'
       });
     }
@@ -452,5 +461,7 @@ export async function publishPlatform(options) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const result = await publishPlatform(parseArgs());
-  console.log(JSON.stringify(result, (key, value) => (Buffer.isBuffer(value) ? undefined : value), 2));
+  // Buffer.toJSON runs before a JSON replacer and would dump every DLL byte into CI logs.
+  for (const spec of result.packed?.specs || []) delete spec.zip;
+  console.log(JSON.stringify(result, null, 2));
 }

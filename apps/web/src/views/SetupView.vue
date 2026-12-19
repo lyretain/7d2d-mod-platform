@@ -16,6 +16,7 @@ const password2 = ref('');
 const busy = ref(false);
 
 async function submit() {
+  if (busy.value) return;
   try {
     if (password.value !== password2.value) throw new Error(t('setup.mismatch'));
     busy.value = true;
@@ -46,16 +47,18 @@ async function submit() {
 
 <template>
   <AuthLayout :title="t('setup.brand')" :lead="t('setup.sub')" :data-lang="i18n.lang">
+    <form @submit.prevent="submit">
     <p class="mb-2 text-theme-xs text-brand-500">{{ t('setup.steps') }}</p>
     <p class="mb-5 text-sm text-gray-500">{{ t('setup.hint') }}</p>
-    <label class="field">{{ t('setup.token') }}</label>
-    <input v-model="token" class="input mb-3" type="password" :placeholder="t('setup.phToken')">
-    <label class="field">{{ t('setup.user') }}</label>
-    <input v-model="username" class="input mb-3" autocomplete="username" :placeholder="t('setup.phUser')">
-    <label class="field">{{ t('setup.password') }}</label>
-    <input v-model="password" class="input mb-3" type="password" autocomplete="new-password" :placeholder="t('setup.phPassword')">
-    <label class="field">{{ t('setup.password2') }}</label>
-    <input v-model="password2" class="input mb-5" type="password" autocomplete="new-password" :placeholder="t('setup.phPassword2')" @keydown.enter="submit">
-    <button type="button" class="btn-primary w-full" :disabled="busy" @click="submit">{{ t('setup.submit') }}</button>
+    <label for="setup-token" class="field">{{ t('setup.token') }}</label>
+    <input id="setup-token" v-model="token" class="input mb-3" type="password" :placeholder="t('setup.phToken')" required>
+    <label for="setup-user" class="field">{{ t('setup.user') }}</label>
+    <input id="setup-user" v-model="username" class="input mb-3" autocomplete="username" :placeholder="t('setup.phUser')" required>
+    <label for="setup-password" class="field">{{ t('setup.password') }}</label>
+    <input id="setup-password" v-model="password" class="input mb-3" type="password" autocomplete="new-password" :placeholder="t('setup.phPassword')" required>
+    <label for="setup-repeat" class="field">{{ t('setup.password2') }}</label>
+    <input id="setup-repeat" v-model="password2" class="input mb-5" type="password" autocomplete="new-password" :placeholder="t('setup.phPassword2')" required>
+    <button type="submit" class="btn-primary w-full" :disabled="busy">{{ busy ? t('nav.loading') : t('setup.submit') }}</button>
+    </form>
   </AuthLayout>
 </template>

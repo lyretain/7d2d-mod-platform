@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="PluginPackageDir" Value="$(PluginPackageDir)" Condition="'$(PluginPackageDir)' != ''" />
+    <ProjectReference Include="../shared/ModPlatform.Shared.csproj" Condition="'$(PluginPackageDir)' == ''" />
+    <Reference Include="ModPlatform.Shared" Condition="'$(PluginPackageDir)' != ''">
+      <HintPath>$(PluginPackageDir)/ModPlatformServer/ModPlatform.Shared.dll</HintPath>
+    </Reference>
+    <Reference Include="BouncyCastle.Cryptography" Condition="'$(PluginPackageDir)' != ''">
+      <HintPath>$(PluginPackageDir)/ModPlatformServer/BouncyCastle.Cryptography.dll</HintPath>
+    </Reference>
+    <Reference Include="Newtonsoft.Json" Condition="Exists('$(GameManagedDir)/Newtonsoft.Json.dll')">
+      <HintPath>$(GameManagedDir)/Newtonsoft.Json.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

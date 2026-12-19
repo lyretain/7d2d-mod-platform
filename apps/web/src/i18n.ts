@@ -1,15 +1,19 @@
 import { reactive } from 'vue';
+import '../../api/src/admin-i18n.js';
 
 export const i18n = reactive({
-  lang: (typeof localStorage !== 'undefined' && (localStorage.getItem('modPlatformLang') === 'en' ? 'en' : localStorage.getItem('modPlatformLang') === 'zh' ? 'zh' : '')) || ''
+  lang: window.I18N!.currentLang()
 });
 
 export function t(key: string, vars?: Record<string, string | number>) {
-  return window.I18N?.t(key, vars) || key;
+  const dictionaries = window.I18N!;
+  let text = dictionaries[i18n.lang][key] || dictionaries.zh[key] || key;
+  if (vars) for (const [name, value] of Object.entries(vars)) text = text.replaceAll(`{${name}}`, () => String(value));
+  return text;
 }
 
 export function currentLang() {
-  return window.I18N?.currentLang() || 'zh';
+  return i18n.lang;
 }
 
 export function setLang(lang: 'zh' | 'en') {

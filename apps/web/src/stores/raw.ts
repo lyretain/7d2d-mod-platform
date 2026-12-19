@@ -1,3 +1,3 @@
-import { reactive } from 'vue';
+import { shallowRef } from 'vue';
 
-export const raw = reactive({ json: '' });
+export const raw = shallowRef<unknown>(null);

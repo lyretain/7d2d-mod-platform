@@ -213,32 +213,33 @@ export function expandPackEntries(snapshot, entries, gameVersion) {
   const ordered = [];
   const seen = new Set();
   const visiting = new Set();
-  const contentsByMod = new Map();
+  // A prerequisite can be visited before its own explicit entry.
+  const explicit = new Map();
   for (const entry of entries || []) {
-    if (entry?.modId && entry.contents) contentsByMod.set(entry.modId, entry.contents);
+    if (!entry?.modId) throw Object.assign(new Error('Invalid pack entry'), { code: 'VALIDATION' });
+    if (explicit.has(entry.modId)) throw Object.assign(new Error(`Duplicate pack entry: ${entry.modId}`), { code: 'VALIDATION' });
+    explicit.set(entry.modId, entry);
   }
 
-  function ensure(modId, preferredVersion, required) {
+  function ensure(modId) {
     if (seen.has(modId)) return;
     if (visiting.has(modId)) throw Object.assign(new Error(`Circular prerequisite: ${modId}`), { code: 'VALIDATION' });
     const mod = snapshot.mods?.[modId];
     if (!mod) throw Object.assign(new Error(`Unknown prerequisite mod: ${modId}`), { code: 'VALIDATION' });
     visiting.add(modId);
-    const version = preferredVersion && mod.versions?.[preferredVersion]
-      ? mod.versions[preferredVersion]
-      : pickCompatibleVersion(mod, gameVersion);
+    const { version: pinned, required, contents } = explicit.get(modId) || {};
+    if (pinned && !Object.hasOwn(mod.versions || {}, pinned)) {
+      throw Object.assign(new Error(`Unknown mod version: ${modId}@${pinned}`), { code: 'VALIDATION' });
+    }
+    const version = pinned ? mod.versions[pinned] : pickCompatibleVersion(mod, gameVersion);
     if (!version) throw Object.assign(new Error(`No compatible version of ${modId} for game ${gameVersion}`), { code: 'VALIDATION' });
-    for (const depId of version.dependsOn || []) ensure(depId, null, true);
+    for (const depId of version.dependsOn || []) ensure(depId);
     visiting.delete(modId);
     seen.add(modId);
-    const contents = contentsByMod.get(modId);
     ordered.push({ modId, version: version.version, required: required !== false, ...(contents ? { contents } : {}) });
   }
 
-  for (const entry of entries || []) {
-    if (!entry?.modId) throw Object.assign(new Error('Invalid pack entry'), { code: 'VALIDATION' });
-    ensure(entry.modId, entry.version, entry.required);
-  }
+  for (const modId of explicit.keys()) ensure(modId);
   return ordered;
 }
 
@@ -317,9 +318,14 @@ export function packDetail(snapshot, packId) {
   if (!pack) return null;
   const release = activeRelease(snapshot, pack);
   const draftManifest = {
-    mods: (pack.entries || []).map((entry) => {
+    mods: expandPackEntries(snapshot, pack.entries, pack.gameVersion).map((entry) => {
       const version = snapshot.mods[entry.modId]?.versions?.[entry.version];
-      return { id: entry.modId, version: entry.version, sha256: version?.artifactSha, size: version?.artifactSize };
+      return {
+        id: entry.modId,
+        version: entry.version,
+        sha256: version?.artifactSha,
+        overlays: overlaysForPackEntry(snapshot, entry)
+      };
     })
   };
   return {

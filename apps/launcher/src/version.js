@@ -1,4 +1,8 @@
-export const LAUNCHER_VERSION = '0.3.0';
+import { readFileSync } from 'node:fs';
+
+// The portable build ships this same package.json alongside node.exe.
+export const LAUNCHER_VERSION = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version;
+if (!parseVersion(LAUNCHER_VERSION)) throw new Error('Invalid launcher version in package.json');
 
 export function parseVersion(value) {
   const match = String(value || '').trim().match(/^(\d+)\.(\d+)\.(\d+)/);

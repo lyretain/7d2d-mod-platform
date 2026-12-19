@@ -2,11 +2,11 @@
 
 [English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
 
-**Hordepin** 是七日杀（7 Days to Die）Mod 的分发与同步平台：服主发布已签名的 ModPack，玩家进服后自动下载并与服务器保持同一套模组。名字取 horde（尸潮）与 pin（钉死）：平台公钥 TOFU 钉死，进服握手再把玩家钉在当前 Pack 上。
+**Hordepin** 是七日杀（7 Days to Die）Mod 的分发与同步平台。服主发布已签名的 ModPack，玩家可在启动游戏前同步，也可由客户端插件在连接时同步。两端各自安装本端专用和共享的模组。名字取 horde（尸潮）与 pin（固定）：固定平台公钥，并通过握手核对服务器要求的 Pack。
 
 插件目录和程序集仍叫 `ModPlatform*`，已安装的服不必改文件夹名。
 
-当前客户端 / 服务端目标为七日杀 `V 3.5.0`（Steam Build `27246757`）。权威版本见 [`project-versions.json`](project-versions.json)。
+当前客户端和服务端目标为七日杀 `V 3.5.0`（Steam Build `27246757`）。**四项实机验收均未完成**：Windows 客户端、Windows 专用服、Windows 本地主机模式、Linux 专用服。[`project-versions.json`](project-versions.json) 中四个 `validated` 标记均为 `false`。
 
 ## 按目的阅读
 
@@ -20,7 +20,7 @@
 ## 已实现功能
 
 - 浏览器管理页面（`apps/web` Vue 后台；无构建产物时回退内嵌页，`/legacy` 保留旧页）
-- 邀请码注册、账户登录和角色权限
+- 普通用户注册、角色邀请码、账户登录和会话撤销
 - 一次性/限次邀请码、有效期和管理员吊销
 - Mod ZIP 上传和版本登记
 - SHA-256 内容寻址与完整性校验
@@ -33,7 +33,7 @@
 - 客户端与服务端故障收集
 - 日志脱敏、故障指纹和重复问题聚合
 - 游戏外部守护程序，用于收集插件加载前发生的崩溃
-- 七日杀客户端和服务端插件源码及已编译 DLL
+- 七日杀客户端和服务端插件源码及构建脚本
 - Docker Compose 部署配置
 
 ## 项目目录
@@ -41,12 +41,13 @@
 ```text
 apps/api/                 云端 API 与旧管理页
 apps/web/                 Vue 3 运营后台
+apps/launcher/            玩家启动器
 apps/updater/             客户端安全更新器
 apps/agent/               游戏进程守护与故障上报
 plugins/client/           七日杀客户端插件源码
 plugins/server/           七日杀服务端插件源码
 plugins/shared/           插件共享协议代码
-artifacts/plugins/        已编译的客户端和服务端插件包
+artifacts/plugins/        本地构建后生成的客户端和服务端插件包
 deploy/                   部署及构建脚本
 docs/                     中英双语：协议、API、安全、部署与教程
 data/                     单节点元数据、签名密钥和 Mod 文件
@@ -57,14 +58,13 @@ data/                     单节点元数据、签名密钥和 Mod 文件
 需要 Node.js 22。上线步骤见 [Linux / 宝塔](docs/LINUX.zh.md)，不要在这里找生产配置。本机：
 
 ```powershell
-cd A:\GameMod\7d2d-mod-platform
 npm --prefix apps/web install
 $env:ADMIN_TOKEN = "替换为至少16位的随机管理令牌"
 $env:PUBLIC_BASE_URL = "http://localhost:8080"
 npm run start:ui
 ```
 
-`start:ui` 会执行 `build:web`，API 在 `http://127.0.0.1:8080` 直接托管 `apps/web/dist`。已有 `dist` 时也可只跑 `npm start`，打开同一地址即为 Vue 后台。应急旧页：`/legacy`。
+`start:ui` 会执行 `build:web`，API 在 `http://127.0.0.1:8080` 直接托管 `apps/web/dist`。已有 `dist` 时也可只跑 `npm start`。Vue 后台正在改为按需加载页面，翻译会在构建时引入；修改译文后请重新构建。应急旧页：`/legacy`。
 
 只改前端、需要热更新时才用 Vite（`/api` 代理到 8080）：
 
@@ -77,12 +77,13 @@ npm run dev:web
 
 ## 客户端同步
 
-通过 ModPack ID 同步：
+通过 ModPack ID 同步时显式指定 `--side client`，排除仅服务端模组（只传 Pack ID 不指定安装端会选中全部模组）：
 
 ```powershell
 node apps/updater/src/cli.js `
   --base-url https://mods.aic.la `
   --pack-id production-pack `
+  --side client `
   --mods-dir "$env:APPDATA\7DaysToDie\Mods"
 ```
 
@@ -95,7 +96,9 @@ node apps/updater/src/cli.js `
   --mods-dir "$env:APPDATA\7DaysToDie\Mods"
 ```
 
-玩家启动器（发现游戏目录、展示差异、同步、启动并重连）：
+更新器会校验缓存包、修复缺失的安装根目录，并先暂存再替换受管目录。只有 overlay 变化时，仅替换受影响的槽位。安装中断后，下次运行会回滚未提交的替换；若 `state.json` 已记录该事务提交，则保留新安装。
+
+玩家启动器（发现游戏目录、展示差异、同步、带服务器地址启动游戏）：
 
 ```powershell
 npm run launcher -- join --base-url https://mods.aic.la --address game.example.com:26900
@@ -107,20 +110,23 @@ npm run launcher -- join --base-url https://mods.aic.la --address game.example.c
 .\deploy\build-launcher.ps1
 ```
 
-便携启动器在同步 Pack 前会检查 `GET /api/v1/public/launcher/latest`，只在 Ed25519 签名和文件哈希都通过后替换自身。
+便携启动器在同步 Pack 前检查 `GET /api/v1/public/launcher/latest`，验证 Ed25519 签名、ZIP 大小和 SHA-256、包结构及版本后才应用更新。默认沿用原参数重启并追加 `--skip-self-update`。这不等于给 EXE 做了 Authenticode 签名。
 
-第一次连接时，更新器会保存平台公钥。以后如果公钥发生变化，更新器会停止安装并要求管理员确认。生产环境建议使用 `--public-key` 显式指定可信公钥。
+Node 更新器默认在首次连接时保存平台公钥环，后续响应中没有任何已知密钥 ID 时停止安装。生产环境建议用 `--public-key` 显式指定可信公钥（base64 SPKI）。
 
 ## 插件包
 
-已编译包位于：
+使用目标游戏的 `Managed` 程序集和 .NET 8 SDK 构建。脚本会核对插件标识和项目元数据，不会改写源码：
 
-```text
-artifacts/plugins/ModPlatformClient
-artifacts/plugins/ModPlatformServer
+```powershell
+.\deploy\build-plugins.ps1 -GameManagedDir "C:\7DTD\7DaysToDie_Data\Managed"
 ```
 
-编译见 [PLUGIN.zh.md](docs/PLUGIN.zh.md)。`main` 上改插件版本后 CI 才会发 Release；密钥见 [DEPLOYMENT.zh.md](docs/DEPLOYMENT.zh.md) 第四节。
+把 `artifacts/plugins/` 下的 `ModPlatformClient` 或 `ModPlatformServer` 整个目录复制到对应的 `Mods`，包括共享 DLL、Bouncy Castle DLL 及许可证。配置平台地址，服务端令牌只放在专用服。详见 [插件指南](docs/PLUGIN.zh.md)。
+
+两端插件安装前均验证清单签名和制品哈希。替换遇到文件占用时保留原安装。专用服在有待处理文件或需要重启时拒绝新连接，启动时也不能仅凭缓存分配开放进服。开启 `AutoRestart` 后，需重启的更新提交成功时，服务端插件每个进程最多请求退出一次，需外部管理器重新拉起。
+
+开启自动同步时，客户端会等同步完成且无需重启后再发送 [HTTP 握手 v1](docs/PROTOCOL.zh.md)。服务端一次性认领 hello 并与当前分配核对。指纹只统计共享模组及其 overlay：没有共享制品时发送 `""`，列表超过 4096 个字符时发送完整列表的 `sha256:` 摘要。它比对安装记录，不逐个校验运行中的文件。含 DLL 的模组建议在启动游戏前同步；运行中更新 DLL 后需重启。
 
 ## 故障守护程序
 
@@ -136,36 +142,31 @@ deploy/guardian.config.example.json
 node apps/agent/src/guardian.js --config deploy/guardian.config.json
 ```
 
-守护程序会启动游戏或专用服务器，记录运行会话，并在异常退出时上传退出码和经过限制的日志尾部。后台还会再次执行日志脱敏。
+守护程序记录运行会话，并在异常退出时上传退出码和长度受限的日志尾部，后台会再次脱敏。示例配置启用启动前同步，失败时拒绝启动。回退到上次有效安装需显式开启、指定 Pack ID、通过缓存清单验签、本地安装状态匹配且没有未完成的事务。默认重启策略为 `never`，`on-failure` 只重试失败，不处理正常退出。
 
 ## 测试
 
 ```powershell
-cd 7d2d-mod-platform
 npm --prefix apps/web ci
 npm run check
 npm run build:web
+npm --prefix apps/web run typecheck
+npm --prefix apps/web exec -- playwright install chromium
+npm --prefix apps/web run test:e2e
+dotnet run --project plugins/tests/PackSync.Tests.csproj -c Release
 ```
 
-当前测试覆盖：
+CI 执行元数据检查、Node 测试、前端构建、Vue 类型检查和 Chromium 浏览器回归，并在 Windows 运行无需游戏引用的插件测试和便携启动器测试。浏览器测试使用临时数据库和回环地址，由本地 API 托管构建后的 `dist`。Windows 已有 Edge 时，可用 `$env:PLAYWRIGHT_CHANNEL = 'msedge'` 替代安装 Chromium。这些测试不会启动游戏。
 
-- manifest 签名和篡改拒绝
-- ModPack 发布
-- 客户端完整下载和安装
-- SHA-256 与 ZIP CRC 校验
-- ZIP 路径穿越防护
-- Windows 大小写重复路径防护
-- 故障日志脱敏与聚合
-- Release 吊销、回滚、紧急停发和握手策略
+CI 检查整次推送或 PR 的差异。插件、项目元数据、插件构建或游戏引用脚本、CI 工作流有变动时，即使没改版本号，也会在 Windows 上使用游戏引用编译并检查插件包。来自 fork 的 PR 跳过需要私有引用的任务。检查通过后，`main` 上插件版本变化或手动触发工作流才进入发布任务，复用已验证的插件产物；仅 `main` 创建或更新 GitHub Release。详见 [部署指南](docs/DEPLOYMENT.zh.md)。
 
 ## 当前边界
 
 - 当前定位是社区自托管平台，不是多租户公共 Mod 市场；多实例部署必须使用 PostgreSQL 和共享对象存储。
 - 可靠流程是启动器在进入游戏前完成同步。
-- 游戏内握手在 V 3.2.0 上的 Windows 真实进服验证仍待完成；本地主机模式和 Linux 专用服务器仍待验证。
+- 编译和协议测试不能证明当前 Build 的实机进服拦截有效。除上述四项实测外，启动器 Authenticode 签名、PostgreSQL 集成测试、完整生产流程验收及压测也待完成，详见 [生产验收清单](docs/PRODUCTION-TODO.zh.md)。
 - 带 DLL/Harmony 的 Mod 通常需要关闭 EAC，并在安装后重启游戏。
-- Docker CLI 已安装，但部署前需要确保 Docker Desktop 后台正在运行。
-- 对外开放前必须实际启用并验收 HTTPS、限流、恶意文件扫描、正式密钥管理和备份恢复流程。
+- Compose 默认生产模式需要配置 `SIGNING_PRIVATE_KEY` 或签名服务 `SIGNING_SERVICE_URL`。对外开放前还须验收 HTTPS、限流、恶意文件扫描、密钥管理，并演练恢复、回滚、吊销和紧急停发。
 
 ## 引用与致谢
 
@@ -175,6 +176,7 @@ npm run build:web
 |---|---|---|
 | [七日杀](https://7daystodie.com/)（The Fun Pimps） | 目标游戏；插件编译引用 | 专有，不包含在本仓库 |
 | [Unity](https://unity.com/) | 编译插件所需的引擎程序集 | 专有；`Private=false`，不拷贝进仓库 |
+| [Bouncy Castle](https://www.bouncycastle.org/) | 两端插件的 Ed25519 验签 | MIT；两个插件包均附许可证 |
 | [Node.js](https://nodejs.org/) | API、更新器、启动器、守护进程运行时 | MIT |
 | [Vue 3](https://vuejs.org/) / [Vue Router](https://router.vuejs.org/) | 管理后台 SPA | MIT |
 | [Vite](https://vite.dev/) | 前端构建 | MIT |

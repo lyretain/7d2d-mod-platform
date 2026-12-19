@@ -31,7 +31,17 @@
 3. `POST /api/v1/packs/:id/rollback`，`releaseId` 指向良好版本。回滚可能影响存档。
 4. 如需立即停止下载：`POST /api/v1/admin/distribution`，`{ "paused": true }`。
 5. 通知频道应收到 webhook；玩家更新器会看到 503。
-6. 服务端 guardian 在后台恢复后会同步回滚后的 Pack。
+6. 后台恢复并恢复分发后，启用 `syncBeforeStart` 的 Guardian 会在下次启动专服前同步回滚后的 Pack。
+
+## 专服 Guardian
+
+复制 `deploy/guardian.config.example.json`，改好路径、Pack 和服端凭据，运行 `node apps/agent/src/guardian.js --config deploy/guardian.config.json`。`command` 应直接指向前台运行的专服程序，避免启动后立即退出的脚本。
+
+- `restartPolicy` 默认为 `never`：只启动一次，返回子进程退出码（同步、启动失败或被信号终止时返回 1）。由 systemd 等外部监督器负责重启时，保留默认值并在监督器中设置重启上限。
+- 显式设为 `on-failure` 才在异常后重试。启用 `syncBeforeStart` 时，每轮启动前都同步。同步失败且不能使用旧包、进程启动失败、运行不足 60 秒后异常退出均计一次；连续达到 `maxRestartFailures`（默认 3，即最多重试两次）就退出。重试间隔从 1 秒起翻倍，最多 30 秒。运行满 60 秒后异常退出会清零连续计数并从 1 秒重新退避。
+- 正常退出不重启。Guardian 收到 `SIGINT` / `SIGTERM` 后取消退避、不再启动，向运行中的直接子进程转发信号并等它退出，随后返回 0。进程失败计数仅限本次 Guardian 运行；同步失败另有 `Mods/.modplatform/restart-breaker.json`，达到同一阈值后暂停同步 30 分钟。
+
+同步失败默认禁止启动。仅当 `allowStartOnSyncFailure: true` 且明确配置 `packId` 时，才可沿用本地安装。`Mods/.modplatform/last-good-manifest.json` 必须能用固定或本地信任的公钥验签且未过期，`state.json` 的 Pack、版本、游戏版本、签名密钥和服务端 Mod 记录必须匹配，受管目录必须存在且不能有未完成事务。仅有服务器地址不够。此选项不会还原文件或确认远端最新吊销状态；紧急停发和回滚期间请关闭。
 
 ## 密钥泄露
 

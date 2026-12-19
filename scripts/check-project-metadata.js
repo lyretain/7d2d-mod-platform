@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LAUNCHER_VERSION } from '../apps/launcher/src/version.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (file) => readFile(path.join(root, file), 'utf8');
@@ -22,6 +23,9 @@ function reject(file, text, description = text) {
 const packageJson = JSON.parse(await read('package.json'));
 if (packageJson.version !== metadata.platformVersion) {
   failures.push(`package.json: version ${packageJson.version} != ${metadata.platformVersion}`);
+}
+if (LAUNCHER_VERSION !== metadata.platformVersion) {
+  failures.push(`apps/launcher: version ${LAUNCHER_VERSION} != ${metadata.platformVersion}`);
 }
 
 const modInfoVersion = `${metadata.pluginVersion}.0`;

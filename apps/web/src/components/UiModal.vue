@@ -1,14 +1,29 @@
 <script setup lang="ts">
-defineProps<{ open: boolean; title: string; hint?: string }>();
+import { ref, useId, watchPostEffect } from 'vue';
+import { X } from 'lucide-vue-next';
+import { t } from '../i18n';
+import { toast } from '../stores/toast';
+const props = defineProps<{ open: boolean; title: string; hint?: string }>();
 const emit = defineEmits<{ close: [] }>();
+const dialog = ref<HTMLDialogElement>();
+const titleId = useId();
+watchPostEffect(() => {
+  if (props.open) dialog.value?.showModal();
+  else dialog.value?.close();
+});
 </script>
 
 <template>
-  <div v-if="open" class="fixed inset-0 z-99999 flex items-center justify-center bg-gray-950/70 p-5" @click.self="emit('close')">
-    <div class="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-gray-900">
-      <h2 class="text-lg font-semibold text-gray-800 dark:text-white/90">{{ title }}</h2>
-      <p v-if="hint" class="mt-1 mb-4 text-sm text-gray-500">{{ hint }}</p>
+  <dialog ref="dialog" :aria-labelledby="titleId" class="m-auto max-h-[90dvh] w-[min(28rem,92vw)] rounded-xl border border-gray-700 bg-gray-900 text-gray-100 backdrop:bg-black/70"
+    @cancel.prevent="emit('close')" @click.self="emit('close')">
+    <div v-if="open" class="p-5">
+      <div class="mb-3 flex items-center justify-between gap-3">
+        <h2 :id="titleId" class="text-lg font-semibold">{{ title }}</h2>
+        <button type="button" class="icon-button" :aria-label="t('nav.close')" @click="emit('close')"><X :size="18"/></button>
+      </div>
+      <p v-if="hint" class="mb-4 text-sm text-gray-400">{{ hint }}</p>
       <slot />
+      <p v-if="toast.visible && toast.kind === 'err'" class="mt-3 text-sm text-error-500" role="alert">{{ toast.text }}</p>
     </div>
-  </div>
+  </dialog>
 </template>

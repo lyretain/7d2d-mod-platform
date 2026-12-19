@@ -1,6 +1,12 @@
+function failureCount(item) {
+  // Only legacy count-only records used count to mean failures.
+  return item.failCount ?? (item.successCount == null ? item.count ?? 0 : 0);
+}
+
 export function classifyFingerprint(item) {
-  const success = item.successCount || 0;
-  const fail = item.failCount || item.count || 0;
+  if (item.dismissed) return 'unknown';
+  const success = item.successCount ?? 0;
+  const fail = failureCount(item);
   const total = success + fail;
   const rate = total ? fail / total : 0;
   if (total >= 8 && rate >= 0.7) return 'confirmed';
@@ -11,12 +17,21 @@ export function classifyFingerprint(item) {
 const crashStages = new Set(['unhandled_exception', 'unobserved_task', 'crash']);
 const successStages = new Set(['successful_session', 'plugin_initialized', 'pack_sync_ok', 'pack_sync_current']);
 
-function isSuccessEvent(event) {
-  return event?.exceptionType === 'Success' || successStages.has(event?.stage);
+export function normalizeFingerprints(fingerprints) {
+  for (const item of Object.values(fingerprints)) {
+    item.failCount = failureCount(item);
+    item.successCount ??= 0;
+    item.gameVersions ??= {};
+    item.packs ??= {};
+    item.mods ??= {};
+    item.conclusion = classifyFingerprint(item);
+  }
 }
 
-function isCrashEvent(event) {
-  return crashStages.has(event?.stage);
+export function diagnosticOutcome(event) {
+  if (event?.exceptionType === 'Success' || successStages.has(event?.stage)) return 'success';
+  if (crashStages.has(event?.stage)) return 'crash';
+  return 'other';
 }
 
 export function ingestDiagnostic(draft, event) {
@@ -36,10 +51,10 @@ export function ingestDiagnostic(draft, event) {
     conclusion: 'unknown',
     dismissed: false
   };
-  const success = isSuccessEvent(event);
+  const outcome = diagnosticOutcome(event);
   fingerprint.count += 1;
-  if (success) fingerprint.successCount += 1;
-  else if (isCrashEvent(event)) fingerprint.failCount += 1;
+  if (outcome === 'success') fingerprint.successCount += 1;
+  else if (outcome === 'crash') fingerprint.failCount += 1;
   fingerprint.lastSeenAt = event.receivedAt;
   fingerprint.gameVersions[event.gameVersion] = (fingerprint.gameVersions[event.gameVersion] || 0) + 1;
   if (event.packId) fingerprint.packs[event.packId] = (fingerprint.packs[event.packId] || 0) + 1;
@@ -75,13 +90,15 @@ export function compatibilityMatrix(snapshot) {
 export function shouldBlockInstalls(snapshot, { threshold = 0.35, minSamples = 8 } = {}) {
   const events = snapshot.diagnostics || [];
   const totals = events.reduce((acc, event) => {
-    if (isSuccessEvent(event)) acc.ok += 1;
-    else if (isCrashEvent(event)) acc.fail += 1;
+    const outcome = diagnosticOutcome(event);
+    if (outcome === 'success') acc.ok += 1;
+    else if (outcome === 'crash') acc.fail += 1;
     return acc;
   }, { fail: 0, ok: 0 });
   const samples = totals.fail + totals.ok;
   const rate = samples ? totals.fail / samples : 0;
-  return { blocked: samples >= minSamples && rate >= threshold, samples, rate };
+  // Anonymous diagnostics can trigger an alert, never a change in distribution policy.
+  return { blocked: Boolean(snapshot.settings?.distributionPaused), alert: samples >= minSamples && rate >= threshold, samples, rate };
 }
 
 export function pruneDiagnostics(draft, { diagnosticDays = 30, auditDays = 0 } = {}) {

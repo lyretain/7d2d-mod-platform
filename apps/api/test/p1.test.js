@@ -6,7 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { analyzeZipBuffer, pickZipAssets } from '../src/analyze.js';
 import { createApp } from '../src/app.js';
-import { compatibilityMatrix, ingestDiagnostic, shouldBlockInstalls } from '../src/compatibility.js';
+import { classifyFingerprint, compatibilityMatrix, ingestDiagnostic, shouldBlockInstalls } from '../src/compatibility.js';
+import { createMetrics } from '../src/observe.js';
 import { s3Sign } from '../src/objects.js';
 import { inspectRequest, securityHeaders } from '../src/security.js';
 import { SigningService } from '../src/signing.js';
@@ -99,7 +100,7 @@ test('rejects expired or unknown-key manifests', async () => {
   assert.equal(verifyManifest(live, signing.publicJwk().publicKey, { revokedKeyIds: [live.signing.keyId] }), false);
 });
 
-test('builds a compatibility matrix and crash-rate gate', () => {
+test('builds a compatibility matrix and separates crash alerts from manual pauses', () => {
   const draft = { diagnostics: [], fingerprints: {} };
   for (let index = 0; index < 8; index += 1) {
     ingestDiagnostic(draft, { id: `e${index}`, fingerprint: 'fp', receivedAt: new Date().toISOString(), gameVersion: '3.10.14', packId: 'pack', stage: 'crash', mods: [{ id: 'example', version: '1.0.0' }] });
@@ -107,7 +108,11 @@ test('builds a compatibility matrix and crash-rate gate', () => {
   ingestDiagnostic(draft, { id: 'ok', fingerprint: 'fp', receivedAt: new Date().toISOString(), gameVersion: '3.10.14', packId: 'pack', stage: 'successful_session', exceptionType: 'Success', mods: [{ id: 'example', version: '1.0.0' }] });
   const rows = compatibilityMatrix(draft);
   assert.equal(rows[0].conclusion, 'confirmed');
-  assert.equal(shouldBlockInstalls(draft, { threshold: 0.35, minSamples: 8 }).blocked, true);
+  assert.deepEqual(shouldBlockInstalls(draft), { blocked: false, alert: true, samples: 9, rate: 8 / 9 });
+  draft.settings = { distributionPaused: true };
+  assert.equal(shouldBlockInstalls(draft).blocked, true);
+  assert.equal(classifyFingerprint({ count: 10, successCount: 10, failCount: 0 }), 'unknown');
+  assert.equal(classifyFingerprint({ count: 8, failCount: 8, dismissed: true }), 'unknown');
 });
 
 test('pack sync HTTP failures do not trip the crash-rate gate', () => {
@@ -115,7 +120,44 @@ test('pack sync HTTP failures do not trip the crash-rate gate', () => {
   for (let index = 0; index < 10; index += 1) {
     ingestDiagnostic(draft, { id: `e${index}`, fingerprint: 'fp', receivedAt: new Date().toISOString(), gameVersion: '3.10.14', packId: 'pack', stage: 'pack_sync_failed', exceptionType: 'HttpRequestException' });
   }
-  assert.equal(shouldBlockInstalls(draft, { threshold: 0.35, minSamples: 8 }).blocked, false);
+  assert.equal(draft.fingerprints.fp.conclusion, 'unknown');
+  assert.deepEqual(shouldBlockInstalls(draft), { blocked: false, alert: false, samples: 0, rate: 0 });
+});
+
+test('diagnostics share metric classification, alert once on threshold crossing and preserve manual state', async (t) => {
+  const metrics = createMetrics();
+  const config = { webhookUrl: 'https://webhook.invalid', crashRateBlockThreshold: 0.5, crashRateMinSamples: 4 };
+  const { base } = await fixture(t, { metrics, config });
+  const alerts = [];
+  const request = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url !== config.webhookUrl) return request(url, options);
+    alerts.push(JSON.parse(options.body));
+    return new Response();
+  });
+  const headers = { authorization: 'Bearer test-admin-token-1234', 'content-type': 'application/json' };
+  const diagnose = (stage) => jsonRequest(`${base}/api/v1/diagnostics`, {
+    method: 'POST', headers, body: JSON.stringify({ sessionId: 'test', side: 'client', gameVersion: '3.0', stage })
+  });
+  const pause = (paused) => jsonRequest(`${base}/api/v1/admin/distribution`, { method: 'POST', headers, body: JSON.stringify({ paused }) });
+  const matrix = () => jsonRequest(`${base}/api/v1/diagnostics/matrix`, { headers });
+  for (const stage of ['pack_sync_failed', 'pack_sync_current', 'pack_sync_ok', 'startup', 'crash', 'unhandled_exception', 'unobserved_task']) {
+    await diagnose(stage);
+  }
+  assert.deepEqual(alerts, [{ source: 'hordepin', type: 'crash-rate', blocked: false, alert: true, samples: 4, rate: 0.5 }]);
+  assert.deepEqual((await matrix()).block, { blocked: false, alert: true, samples: 5, rate: 0.6 });
+  assert.equal(metrics.snapshot().syncOk, 2);
+  assert.equal(metrics.snapshot().syncFail, 1);
+  assert.equal(metrics.snapshot().crashRate, 3 / 5);
+  assert.equal((await jsonRequest(`${base}/status`)).distributionPaused, false);
+  await pause(true);
+  await diagnose('successful_session');
+  await diagnose('plugin_initialized');
+  assert.deepEqual((await matrix()).block, { blocked: true, alert: false, samples: 7, rate: 3 / 7 });
+  await diagnose('crash');
+  assert.equal(alerts.filter((event) => event.type === 'crash-rate').length, 2);
+  await pause(false);
+  assert.deepEqual((await matrix()).block, { blocked: false, alert: true, samples: 8, rate: 0.5 });
 });
 
 test('account lifecycle, 2FA and health endpoints', async (t) => {

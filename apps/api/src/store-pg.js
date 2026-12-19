@@ -1,31 +1,5 @@
 import { PgPool } from './postgres.js';
-import { EMPTY } from './store.js';
-import { migrateSlotContents } from './catalog.js';
-
-function hydrateState(value) {
-  const parsed = typeof value === 'string' ? JSON.parse(value) : value;
-  const state = {
-    ...structuredClone(EMPTY),
-    ...parsed,
-    settings: { ...structuredClone(EMPTY.settings), ...(parsed.settings || {}) },
-    reviews: parsed.reviews || {},
-    bannedHashes: parsed.bannedHashes || {},
-    rateLimits: parsed.rateLimits || {},
-    signingKeys: parsed.signingKeys || {},
-    passwordResets: parsed.passwordResets || {},
-    webhooks: Array.isArray(parsed.webhooks) ? parsed.webhooks : [],
-    maintenance: { ...structuredClone(EMPTY.maintenance), ...(parsed.maintenance || {}) },
-    stats: { ...structuredClone(EMPTY.stats), ...(parsed.stats || {}) },
-    confirmations: parsed.confirmations || {},
-    handshakes: parsed.handshakes || {},
-    launcher: { channels: {}, ...(parsed.launcher || {}) },
-    contents: parsed.contents || {},
-    audit: Array.isArray(parsed.audit) ? parsed.audit : [],
-    schemaVersion: 3
-  };
-  migrateSlotContents(state);
-  return state;
-}
+import { EMPTY, hydrateState, JsonStore } from './store.js';
 
 export const MIGRATIONS = [
   {
@@ -60,7 +34,7 @@ export class PostgresStore {
   constructor(databaseUrl) {
     this.pool = new PgPool(databaseUrl);
     this.data = null;
-    this.version = 0;
+    this.version = -1;
   }
 
   async init() {
@@ -69,13 +43,25 @@ export class PostgresStore {
       const applied = await this.pool.query('SELECT id FROM schema_migrations WHERE id = $1', [migration.id]);
       if (!applied.rows.length) {
         if (migration.id !== 1) await this.pool.query(migration.sql);
-        await this.pool.query('INSERT INTO schema_migrations(id, name) VALUES ($1, $2)', [migration.id, migration.name]);
+        await this.pool.query('INSERT INTO schema_migrations(id, name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [migration.id, migration.name]);
       }
     }
-    const existing = await this.pool.query('SELECT data, version FROM platform_state WHERE id = 1');
-    if (existing.rows.length) {
-      this.data = hydrateState(existing.rows[0].data);
-      this.version = Number(existing.rows[0].version);
+    await this.pool.query('INSERT INTO platform_state(id, schema_version, data, version) VALUES (1, 3, $1::jsonb, 0) ON CONFLICT (id) DO NOTHING', [JSON.stringify(EMPTY)]);
+    await this.refresh();
+  }
+
+  async refresh() {
+    // A single statement observes one committed version and skips the JSONB payload on cache hits.
+    const known = this.version;
+    const { rows: [row] } = await this.pool.query(
+      'SELECT version, CASE WHEN version > $1 THEN data END AS data FROM platform_state WHERE id = 1', [known]
+    );
+    const version = Number(row?.version);
+    if (!Number.isSafeInteger(version) || version < known) throw new Error('Missing or regressed platform state');
+    // A later refresh or write may already have completed while this query was in flight.
+    if (version > this.version) {
+      this.data = hydrateState(row.data);
+      this.version = version;
     }
   }
 
@@ -84,18 +70,20 @@ export class PostgresStore {
   }
 
   async mutate(fn) {
-    return this.pool.transaction(async (connection) => {
+    const committed = await this.pool.transaction(async (connection) => {
       const locked = await connection.query('SELECT data, version FROM platform_state WHERE id = 1 FOR UPDATE');
-      const draft = locked.rows.length ? hydrateState(locked.rows[0].data) : structuredClone(this.data || EMPTY);
+      const version = Number(locked.rows[0]?.version);
+      if (!Number.isSafeInteger(version + 1) || version < this.version) throw new Error('Missing or regressed platform state');
+      const draft = hydrateState(locked.rows[0].data);
       const result = await fn(draft);
-      const nextVersion = Number(locked.rows[0]?.version || 0) + 1;
-      const payload = JSON.stringify(draft);
-      if (locked.rows.length) await connection.query('UPDATE platform_state SET data = $1::jsonb, version = $2, schema_version = 3 WHERE id = 1', [payload, nextVersion]);
-      else await connection.query('INSERT INTO platform_state(id, schema_version, data, version) VALUES (1, 3, $1::jsonb, $2)', [payload, nextVersion]);
-      this.data = draft;
-      this.version = nextVersion;
-      return result;
+      await connection.query('UPDATE platform_state SET data = $1::jsonb, version = $2, schema_version = 3 WHERE id = 1', [JSON.stringify(draft), version + 1]);
+      return { draft, version: version + 1, result };
     });
+    if (committed.version > this.version) {
+      this.data = committed.draft;
+      this.version = committed.version;
+    }
+    return committed.result;
   }
 
   async ready() {
@@ -114,7 +102,6 @@ export class PostgresStore {
 
 export async function createStore({ dataDir, databaseUrl }) {
   if (!databaseUrl) {
-    const { JsonStore } = await import('./store.js');
     const path = await import('node:path');
     const store = new JsonStore(path.join(dataDir, 'state', 'database.json'));
     await store.init();
@@ -123,10 +110,6 @@ export async function createStore({ dataDir, databaseUrl }) {
   }
   const store = new PostgresStore(databaseUrl);
   await store.init();
-  if (!store.data) {
-    store.data = structuredClone(EMPTY);
-    await store.pool.query('INSERT INTO platform_state(id, schema_version, data, version) VALUES (1, 3, $1::jsonb, 0)', [JSON.stringify(store.data)]);
-  }
   return store;
 }
 

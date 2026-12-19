@@ -1,16 +1,35 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { access, mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Readable, Transform } from 'node:stream';
-import { extractZipFile, listZipFile } from './zip.js';
-import { manifestArtifacts, overlayKey, remapOverlayEntry } from './overlay.js';
+import { extractZipFile } from './zip.js';
+import { changedSlots, manifestArtifacts, overlayKey, remapOverlayEntry } from './overlay.js';
 import { verifyManifest } from './verify.js';
-import { modsForInstallSide, normalizeInstallSide } from '../../api/src/protocol.js';
+import { modsForInstallSide, normalizeInstallSide, PLATFORM_PLUGIN_MODS } from '../../api/src/protocol.js';
+
+const pluginRoots = new Map(Object.entries(PLATFORM_PLUGIN_MODS).map(([id, plugin]) =>
+  [plugin.root.toLowerCase(), { ...plugin, id }]));
+
+// Keep machine-specific configuration outside the contents of a released ZIP.
+async function preservePluginConfig(plugin, backup, staged) {
+  const files = plugin.side === 'server' ? ['server.config.json', 'current-assignment.json'] : ['client.config.json'];
+  for (const file of files) {
+    const source = path.join(backup, file);
+    const info = await fileInfo(source);
+    if (!info) continue;
+    if (!info.isFile()) throw new Error(`Unexpected plugin configuration type: ${file}`);
+    await copyFile(source, path.join(staged, file));
+  }
+}
+
+async function fileInfo(file) {
+  try { return await lstat(file); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
 
 async function exists(file) {
-  try { await access(file); return true; } catch { return false; }
+  return Boolean(await fileInfo(file));
 }
 
 async function readJson(file, fallback) {
@@ -19,9 +38,14 @@ async function readJson(file, fallback) {
 
 async function atomicJson(file, value) {
   await mkdir(path.dirname(file), { recursive: true });
-  const temporary = `${file}.${process.pid}.tmp`;
-  await writeFile(temporary, JSON.stringify(value, null, 2));
-  await rename(temporary, file);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(value, null, 2), { flag: 'wx', flush: true });
+    await rename(temporary, file);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 function controlDirFor(modsDir, profile) {
@@ -76,18 +100,91 @@ async function assertDiskSpace(dir, needed) {
   }
 }
 
-async function recoverTransaction(txnFile) {
-  const txn = await readJson(txnFile, null);
-  if (!txn?.items?.length || txn.committed) {
-    if (txn) await rm(txnFile, { force: true });
-    return false;
-  }
+function safeName(name) {
+  return typeof name === 'string' && /^[^\\/:*?"<>|.\0][^\\/:*?"<>|\0]{0,127}$/.test(name) && !/[. ]$/.test(name);
+}
+
+function transactionPaths(controlDir, modsDir, id, item) {
+  if (!safeName(item.root) || (item.slot !== undefined && !safeName(item.slot))) throw new Error('Invalid transaction path');
+  const relative = path.join(item.root, item.slot || '');
+  return {
+    target: path.join(modsDir, relative),
+    backup: path.join(controlDir, 'backups', id, relative),
+    staged: item.install ? path.join(controlDir, `stage-${id}`, relative) : null
+  };
+}
+
+async function rollback(controlDir, modsDir, txn) {
+  const failures = [];
   for (const item of [...txn.items].reverse()) {
-    if (item.installed) await rm(item.target, { recursive: true, force: true }).catch(() => {});
-    if (item.hadTarget && await exists(item.backup)) await rename(item.backup, item.target).catch(() => {});
+    const { target, backup, staged } = transactionPaths(controlDir, modsDir, txn.id, item);
+    try {
+      // A missing backup normally means the old target never moved, or was already restored.
+      if (item.hadTarget && !await exists(backup)) {
+        if (!await exists(target)) throw new Error(`Missing target and backup: ${target}`);
+        continue;
+      }
+      if (await exists(target)) {
+        // rename consumes the staged directory. Never infer execution from intent.
+        if (staged && !await exists(staged)) await rename(target, staged);
+        else if (item.hadTarget) throw new Error(`Cannot restore backup over unexpected directory: ${target}`);
+      }
+      if (item.hadTarget) await rename(backup, target);
+    } catch (error) {
+      failures.push(error);
+    }
   }
+  if (failures.length) throw new AggregateError(failures, failures.map((error) => error.message).join('; '));
+}
+
+async function recoverLegacy(controlDir, modsDir, txn, state) {
+  // Old journals stored absolute paths and intent only. Preserve displaced
+  // directories in backups: there is no staging evidence for a fresh install.
+  const backups = path.join(controlDir, 'backups');
+  const displaced = path.join(backups, `recovered-${randomUUID()}`);
+  for (const { target, backup } of txn.items) {
+    if (!safeName(path.basename(target)) || path.dirname(target) !== modsDir ||
+        path.dirname(path.dirname(backup)) !== backups || path.basename(backup) !== path.basename(target)) {
+      throw new Error('Invalid legacy transaction path');
+    }
+  }
+  // The previous updater could crash after publishing state but before marking
+  // the journal committed. There is no old state snapshot in that format.
+  if (Date.parse(state?.updatedAt) >= Date.parse(txn.startedAt)) {
+    let published = true;
+    for (const { target, backup, installed, hadTarget } of txn.items) {
+      if (Boolean(state.managedRoots?.[path.basename(target)]) !== installed ||
+          await exists(target) !== installed || (hadTarget && !await exists(backup))) {
+        published = false;
+        break;
+      }
+    }
+    if (published) return;
+  }
+  for (const { target, backup, installed, hadTarget } of [...txn.items].reverse()) {
+    if (hadTarget && !await exists(backup)) continue;
+    if (installed && await exists(target)) {
+      await mkdir(displaced, { recursive: true });
+      await rename(target, path.join(displaced, path.basename(target)));
+    }
+    if (hadTarget) await rename(backup, target);
+  }
+}
+
+async function recoverTransaction(controlDir, modsDir) {
+  const txnFile = path.join(controlDir, 'transaction.json');
+  const txn = await readJson(txnFile, null);
+  if (!txn) return;
+  const state = await readJson(path.join(controlDir, 'state.json'), null);
+  if (txn.schemaVersion === 2) {
+    if (!/^[a-f0-9-]{36}$/.test(txn.id)) throw new Error('Invalid transaction id');
+    if (state?.transactionId !== txn.id) await rollback(controlDir, modsDir, txn);
+  } else if (!txn.committed) {
+    await recoverLegacy(controlDir, modsDir, txn, state);
+  }
+  // Keep both journal and staging evidence if any recovery step fails.
   await rm(txnFile, { force: true });
-  return true;
+  if (txn.schemaVersion === 2) await rm(path.join(controlDir, `stage-${txn.id}`), { recursive: true, force: true });
 }
 
 async function pruneDir(dir, { keep = new Set(), maxAgeMs = 14 * 86400_000 } = {}) {
@@ -111,8 +208,16 @@ async function pruneDir(dir, { keep = new Set(), maxAgeMs = 14 * 86400_000 } = {
 
 export async function download(url, target, expectedSha, expectedSize, { signal, onProgress, resume = true, bandwidth } = {}) {
   const partial = `${target}.partial`;
-  let existing = 0;
-  if (resume && await exists(partial)) existing = (await stat(partial)).size;
+  const info = await fileInfo(partial);
+  let existing = resume && info?.isFile() ? info.size : 0;
+  if (info && (!existing || (expectedSize && existing >= expectedSize))) {
+    if (existing && await cacheMatches(partial, { sha256: expectedSha, size: expectedSize })) {
+      await rename(partial, target);
+      return;
+    }
+    await rm(partial, { force: true });
+    existing = 0;
+  }
   const headers = {};
   if (existing > 0) headers.Range = `bytes=${existing}-`;
   const response = await fetch(url, { redirect: 'follow', headers, signal: signal || AbortSignal.timeout(30 * 60 * 1000) });
@@ -125,7 +230,9 @@ export async function download(url, target, expectedSha, expectedSize, { signal,
   const total = expectedSize || (existing + advertised) || advertised;
   if (expectedSize && response.status !== 206 && advertised && advertised !== expectedSize) throw new Error(`Download size differs from manifest: ${url}`);
   const hash = createHash('sha256');
-  if (existing) hash.update(await readFile(partial));
+  if (existing) {
+    for await (const chunk of createReadStream(partial)) hash.update(chunk);
+  }
   let size = existing;
   const started = Date.now();
   const meter = new Transform({
@@ -167,8 +274,16 @@ export async function trustPublicKey(baseUrl, controlDir, explicitKey) {
 export async function loadVerifiedManifest({ baseUrl, packId, modsDir, explicitPublicKey, profile, signal }) {
   const resolvedMods = path.resolve(modsDir);
   const controlDir = controlDirFor(resolvedMods, profile);
+  // Only the game plugin knows how to recover its own swap journal. Do not
+  // create a second state directory next to an unmigrated server installation.
+  if (await exists(path.join(resolvedMods, 'ModPlatformServer', '.modplatform'))) {
+    throw new Error('Legacy server state found. Run the server plugin migration before external sync.');
+  }
+  if (await exists(path.join(resolvedMods, '.modplatform', 'plugin-transaction.json'))) {
+    throw new Error('An unfinished plugin transaction requires recovery by the game plugin before external sync.');
+  }
   await mkdir(controlDir, { recursive: true });
-  await recoverTransaction(path.join(controlDir, 'transaction.json'));
+  await recoverTransaction(controlDir, resolvedMods);
   const trusted = await trustPublicKey(baseUrl, controlDir, explicitPublicKey);
   const response = await fetch(`${baseUrl.replace(/\/$/, '')}/api/v1/public/packs/${encodeURIComponent(packId)}/latest`, { signal: signal || AbortSignal.timeout(30_000) });
   if (response.status === 503) {
@@ -192,7 +307,7 @@ export function planFromManifest(manifest, state = { managedRoots: {} }, side) {
   for (const mod of mods) {
     const overlaySize = (mod.overlays || []).reduce((sum, item) => sum + (item.size || 0), 0);
     for (const root of mod.installRoots || []) {
-      const current = state.managedRoots?.[root];
+      const current = Object.hasOwn(state.managedRoots || {}, root) ? state.managedRoots[root] : null;
       const action = !current ? 'install' : rootMatches(current, mod) ? 'unchanged' : 'update';
       desired.set(root, mod);
       items.push({
@@ -209,7 +324,7 @@ export function planFromManifest(manifest, state = { managedRoots: {} }, side) {
     }
   }
   for (const root of Object.keys(state.managedRoots || {})) {
-    if (!desired.has(root)) items.push({ action: 'remove', root, ...state.managedRoots[root] });
+    if (!desired.has(root) && !pluginRoots.has(root.toLowerCase())) items.push({ ...state.managedRoots[root], action: 'remove', root });
   }
   const bytes = items.filter((item) => item.action === 'install' || item.action === 'update').reduce((sum, item) => sum + (item.size || 0), 0);
   return {
@@ -223,143 +338,184 @@ export function planFromManifest(manifest, state = { managedRoots: {} }, side) {
   };
 }
 
-export async function planPack(options) {
-  const { manifest, controlDir } = await loadVerifiedManifest(options);
-  const state = await readJson(path.join(controlDir, 'state.json'), { schemaVersion: 1, managedRoots: {}, installedArtifacts: {} });
-  return { manifest, plan: planFromManifest(manifest, state, options.side) };
+async function cacheMatches(file, item) {
+  const info = await fileInfo(file);
+  if (!info?.isFile() || (item.size && info.size !== item.size)) return false;
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex') === item.sha256;
 }
 
-export async function syncPack({ baseUrl, packId, modsDir, explicitPublicKey, profile, force = false, onProgress, signal, concurrency = 2, bandwidth, cacheDays = 14, side } = {}) {
-  const { manifest, controlDir, resolvedMods } = await loadVerifiedManifest({ baseUrl, packId, modsDir, explicitPublicKey, profile, signal });
+async function preparePack(options) {
+  const { manifest, controlDir, resolvedMods } = await loadVerifiedManifest(options);
   const cacheDir = path.join(controlDir, 'cache');
-  const stageDir = path.join(controlDir, `stage-${Date.now()}`);
-  const backupDir = path.join(controlDir, 'backups', `${Date.now()}`);
-  const stateFile = path.join(controlDir, 'state.json');
-  const txnFile = path.join(controlDir, 'transaction.json');
-  const state = await readJson(stateFile, { schemaVersion: 1, managedRoots: {}, installedArtifacts: {} });
-  const mods = modsForInstallSide(manifest.mods, side);
-  const filtered = { ...manifest, mods };
-  const plan = planFromManifest(filtered, state);
-  if (onProgress) onProgress({ phase: 'plan', plan });
-  await assertDiskSpace(controlDir, plan.downloadBytes + mods.reduce((sum, mod) => sum + (mod.size || 0), 0));
-  const desiredRoots = new Map();
-  const transaction = [];
-
-  try {
-    const needed = [];
-    const seenArtifacts = new Set();
-    for (const mod of mods) {
-      if (!/^[a-f0-9]{64}$/.test(mod.sha256) || !Array.isArray(mod.installRoots) || !mod.installRoots.length) throw new Error(`Manifest contains an invalid artifact entry: ${mod.id}`);
-      for (const overlay of mod.overlays || []) {
-        if (!/^[a-f0-9]{64}$/.test(overlay.sha256) || !/^[^\\/:*?"<>|.][^\\/:*?"<>|]{0,127}$/.test(overlay.path || '')) {
-          throw new Error(`Manifest contains an invalid content overlay: ${mod.id}`);
-        }
-      }
-      if ((mod.installRoots || []).every((root) => rootMatches(state.managedRoots?.[root], mod))) continue;
-      for (const item of manifestArtifacts(mod)) {
-        if (seenArtifacts.has(item.sha256)) continue;
-        seenArtifacts.add(item.sha256);
-        needed.push(item);
+  const state = await readJson(path.join(controlDir, 'state.json'), { schemaVersion: 1, managedRoots: {} });
+  const current = new Map(Object.entries(state.managedRoots || {}));
+  const mods = modsForInstallSide(manifest.mods, options.side);
+  const desired = new Map();
+  const rootNames = new Map();
+  for (const root of [...current.keys(), ...mods.flatMap((mod) => mod.installRoots || [])]) {
+    if (!safeName(root)) throw new Error(`Unsafe install root '${root}'`);
+    const key = process.platform === 'win32' ? root.toLowerCase() : root;
+    if (rootNames.has(key) && rootNames.get(key) !== root) throw new Error(`Conflicting install root names: ${rootNames.get(key)}, ${root}`);
+    rootNames.set(key, root);
+  }
+  const work = new Map();
+  const needed = new Map();
+  for (const mod of mods) {
+    if (!/^[a-f0-9]{64}$/.test(mod.sha256) || !Array.isArray(mod.installRoots) || !mod.installRoots.length) throw new Error(`Manifest contains an invalid artifact entry: ${mod.id}`);
+    for (const overlay of mod.overlays || []) {
+      if (!/^[a-f0-9]{64}$/.test(overlay.sha256) || !safeName(overlay.path)) throw new Error(`Manifest contains an invalid content overlay: ${mod.id}`);
+    }
+    const owner = {
+      modId: mod.id, version: mod.version, sha256: mod.sha256, installSide: normalizeInstallSide(mod.installSide),
+      overlays: (mod.overlays || []).map(({ id, path, sha256 }) => ({ id, path, sha256 }))
+    };
+    for (const root of mod.installRoots) {
+      const plugin = pluginRoots.get(root.toLowerCase());
+      if (plugin && (plugin.id !== mod.id || plugin.root !== root)) throw new Error(`Reserved plugin root: ${root}`);
+      if (desired.has(root)) throw new Error(`Multiple artifacts own the same install root: ${root}`);
+      desired.set(root, owner);
+      const info = await fileInfo(path.join(resolvedMods, root));
+      if (!info) current.delete(root);
+      else if (!info.isDirectory()) throw new Error(`Install root is not a directory: ${root}`);
+      const prior = current.get(root);
+      if (rootMatches(prior, mod)) continue;
+      const full = prior?.sha256 !== mod.sha256;
+      const slots = changedSlots(full ? [] : prior.overlays, mod.overlays);
+      work.set(root, { mod, full, slots, hadTarget: Boolean(info) });
+      // Removing the last overlay restores any original files from the framework.
+      if (full || slots.some((slot) => !slot.after.length)) needed.set(mod.sha256, mod);
+      for (const slot of slots) {
+        if (!safeName(slot.path)) throw new Error(`Invalid previous overlay path: ${slot.path}`);
+        for (const item of slot.after) needed.set(item.sha256, item);
       }
     }
-    await mapLimit(needed, concurrency, async (item) => {
-      const cacheFile = path.join(cacheDir, `${item.sha256}.zip`);
-      if (!(await exists(cacheFile)) || (item.size && (await stat(cacheFile)).size !== item.size)) {
-        await rm(cacheFile, { force: true });
-        await download(item.url, cacheFile, item.sha256, item.size, { signal, onProgress, bandwidth });
-      } else {
-        const hash = createHash('sha256');
-        await pipeline(createReadStream(cacheFile), new Transform({ transform(chunk, _encoding, callback) { hash.update(chunk); callback(null, chunk); } }), new Transform({ transform(_chunk, _encoding, callback) { callback(); } }));
-        if (hash.digest('hex') !== item.sha256) { await rm(cacheFile, { force: true }); throw new Error(`Cached artifact hash mismatch: ${item.id}`); }
+  }
+  const plan = planFromManifest({ ...manifest, mods }, { managedRoots: Object.fromEntries(current) });
+  const downloads = [];
+  plan.downloadBytes = 0;
+  for (const item of needed.values()) {
+    const file = path.join(cacheDir, `${item.sha256}.zip`);
+    if (await cacheMatches(file, item)) continue;
+    const complete = await cacheMatches(`${file}.partial`, item);
+    if (!complete) plan.downloadBytes += item.size || 0;
+    downloads.push({ file, item, complete });
+  }
+  return { manifest, controlDir, resolvedMods, cacheDir, state, mods, desired, work, downloads, plan };
+}
+
+export async function planPack(options) {
+  const { manifest, plan } = await preparePack(options);
+  return { manifest, plan };
+}
+
+async function stageRoot(cacheDir, stageDir, root, { mod, full, slots }) {
+  const stagedRoot = path.join(stageDir, root);
+  const restore = new Set(slots.filter((slot) => !slot.after.length).map((slot) => slot.path));
+  if (full || restore.size) {
+    await extractZipFile(path.join(cacheDir, `${mod.sha256}.zip`), stageDir, {
+      mapName(name) {
+        const [entryRoot, slot] = name.split('/');
+        return entryRoot === root && (full || restore.has(slot)) ? name : null;
       }
     });
+    if (full && !(await fileInfo(stagedRoot))?.isDirectory()) throw new Error(`Staged install root is missing: ${root}`);
+  }
+  for (const slot of slots) {
+    const dest = path.join(stagedRoot, slot.path);
+    if (full) await rm(dest, { recursive: true, force: true });
+    for (const overlay of slot.after) {
+      await extractZipFile(path.join(cacheDir, `${overlay.sha256}.zip`), dest, {
+        overwrite: true,
+        mapName: (name) => remapOverlayEntry(name, overlay.path, mod.installRoots)
+      });
+    }
+  }
+}
 
-    for (const mod of mods) {
-      const owner = { modId: mod.id, version: mod.version, sha256: mod.sha256, installSide: normalizeInstallSide(mod.installSide), overlays: (mod.overlays || []).map((item) => ({ id: item.id, path: item.path, sha256: item.sha256 })) };
-      const unchanged = mod.installRoots.every((root) => rootMatches(state.managedRoots?.[root], mod));
-      if (unchanged) {
-        for (const root of mod.installRoots) desiredRoots.set(root, owner);
-        continue;
-      }
-      const cacheFile = path.join(cacheDir, `${mod.sha256}.zip`);
-      const entries = await listZipFile(cacheFile);
-      const archiveRoots = new Set(entries.map((entry) => entry.name.split('/')[0]));
-      for (const root of mod.installRoots) {
-        if (!/^[^\\/:*?"<>|.][^\\/:*?"<>|]{0,127}$/.test(root) || !archiveRoots.has(root)) throw new Error(`Unsafe or missing install root '${root}' in ${mod.id}`);
-        if (desiredRoots.has(root)) throw new Error(`Multiple artifacts own the same install root: ${root}`);
-        desiredRoots.set(root, owner);
-      }
-      await extractZipFile(cacheFile, stageDir);
-      const clearedOverlays = new Set();
-      for (const overlay of mod.overlays || []) {
-        const overlayFile = path.join(cacheDir, `${overlay.sha256}.zip`);
-        for (const root of mod.installRoots) {
-          const dest = path.join(stageDir, root, overlay.path);
-          if (!clearedOverlays.has(dest)) {
-            await rm(dest, { recursive: true, force: true });
-            clearedOverlays.add(dest);
-          }
-          await extractZipFile(overlayFile, dest, {
-            overwrite: true,
-            mapName: (name) => remapOverlayEntry(name, overlay.path, mod.installRoots)
-          });
+export async function syncPack(options = {}) {
+  const { profile, force = false, onProgress, signal, concurrency = 2, bandwidth, cacheDays = 14 } = options;
+  const { manifest, controlDir, resolvedMods, cacheDir, state, mods, desired, work, downloads, plan } = await preparePack(options);
+  const txn = { schemaVersion: 2, id: randomUUID(), items: [] };
+  const stageDir = path.join(controlDir, `stage-${txn.id}`);
+  const backupDir = path.join(controlDir, 'backups', txn.id);
+  const txnFile = path.join(controlDir, 'transaction.json');
+  onProgress?.({ phase: 'plan', plan });
+  for (const [root, { hadTarget }] of work) {
+    if (hadTarget && !Object.hasOwn(state.managedRoots || {}, root) && !force) throw new Error(`Refusing to replace unmanaged Mod directory: ${root}`);
+  }
+  await assertDiskSpace(controlDir, plan.downloadBytes + plan.items.reduce((sum, item) => sum + (work.has(item.root) ? item.size : 0), 0));
+  await mapLimit(downloads, concurrency, async ({ file, item, complete }) => {
+    await rm(file, { force: true });
+    if (complete) return rename(`${file}.partial`, file);
+    await download(item.url, file, item.sha256, item.size, { signal, onProgress, bandwidth });
+  });
+
+  let journaled = false;
+  try {
+    for (const [root, change] of work) {
+      await stageRoot(cacheDir, stageDir, root, change);
+      if (change.full) {
+        txn.items.push({ root, hadTarget: change.hadTarget, install: true });
+      } else {
+        for (const { path: slot } of change.slots) {
+          const hadTarget = await exists(path.join(resolvedMods, root, slot));
+          const install = await exists(path.join(stageDir, root, slot));
+          if (hadTarget || install) txn.items.push({ root, slot, hadTarget, install });
         }
       }
     }
-
+    for (const root of Object.keys(state.managedRoots || {})) {
+      if (desired.has(root) || pluginRoots.has(root.toLowerCase())) continue;
+      if (await exists(path.join(resolvedMods, root))) txn.items.push({ root, hadTarget: true, install: false });
+    }
     await mkdir(backupDir, { recursive: true });
-    for (const [root, owner] of desiredRoots) {
-      if (state.managedRoots?.[root]?.sha256 === owner.sha256 && await exists(path.join(resolvedMods, root))) continue;
-      const target = path.join(resolvedMods, root);
-      const staged = path.join(stageDir, root);
-      const backup = path.join(backupDir, root);
-      if (!(await exists(staged))) throw new Error(`Staged install root is missing: ${root}`);
-      const hadTarget = await exists(target);
-      if (hadTarget && !state.managedRoots[root] && !force) throw new Error(`Refusing to replace unmanaged Mod directory: ${root}`);
-      transaction.push({ target, backup, staged, hadTarget, installed: true, root, owner });
-    }
-    for (const root of Object.keys(state.managedRoots)) {
-      if (desiredRoots.has(root)) continue;
-      const target = path.join(resolvedMods, root);
-      const backup = path.join(backupDir, root);
-      transaction.push({ target, backup, hadTarget: await exists(target), installed: false, root });
-    }
-    await atomicJson(txnFile, { items: transaction.map(({ staged, root, owner, ...item }) => item), committed: false, startedAt: new Date().toISOString() });
-    for (const item of transaction) {
-      if (item.installed) {
-        if (item.hadTarget) await rename(item.target, item.backup);
-        await rename(item.staged, item.target);
-        state.managedRoots[item.root] = item.owner;
-      } else {
-        if (item.hadTarget) await rename(item.target, item.backup);
-        delete state.managedRoots[item.root];
-      }
+    await atomicJson(txnFile, txn);
+    journaled = true;
+    for (const item of txn.items) {
+      const { target, backup, staged } = transactionPaths(controlDir, resolvedMods, txn.id, item);
+      if (item.hadTarget) {
+        await mkdir(path.dirname(backup), { recursive: true });
+        await rename(target, backup);
+        const plugin = pluginRoots.get(item.root.toLowerCase());
+        if (plugin && staged && !item.slot) await preservePluginConfig(plugin, backup, staged);
+      } else if (await exists(target)) throw new Error(`Install target appeared during sync: ${target}`);
+      if (staged) await rename(staged, target);
     }
     state.packId = manifest.packId;
     state.packVersion = manifest.packVersion;
     state.gameVersion = manifest.gameVersion;
     state.profile = profile || null;
     state.keyId = manifest.signing?.keyId || null;
-    state.installedArtifacts = Object.fromEntries([...desiredRoots].map(([root, owner]) => [root, owner]));
+    state.managedRoots = Object.fromEntries(desired);
+    state.installedArtifacts = Object.fromEntries(desired);
     state.updatedAt = new Date().toISOString();
     state.requiresRestart = mods.some((mod) => mod.requiresRestart);
-    await atomicJson(stateFile, state);
-    await atomicJson(txnFile, { items: transaction.map(({ staged, root, owner, ...item }) => item), committed: true, startedAt: new Date().toISOString() });
+    // Publishing state is the only commit point; until then old state is intact.
+    state.transactionId = txn.id;
+    await atomicJson(path.join(controlDir, 'state.json'), state);
+  } catch (error) {
+    try {
+      if (journaled) await recoverTransaction(controlDir, resolvedMods);
+      else await rm(stageDir, { recursive: true, force: true });
+    } catch (recoveryError) {
+      throw new AggregateError([error, recoveryError], `${error.message}; recovery failed: ${recoveryError.message}`);
+    }
+    throw error;
+  }
+
+  // Cleanup must never roll back an already published installation.
+  try {
     await rm(txnFile, { force: true });
     await rm(stageDir, { recursive: true, force: true });
     await pruneDir(cacheDir, {
       keep: new Set(mods.flatMap((mod) => manifestArtifacts(mod).map((item) => `${item.sha256}.zip`))),
       maxAgeMs: cacheDays * 86400_000
     });
-    await pruneDir(path.join(controlDir, 'backups'), { maxAgeMs: cacheDays * 86400_000 });
-    return { manifest, state, backupDir };
+    await pruneDir(path.join(controlDir, 'backups'), { keep: new Set([txn.id]), maxAgeMs: cacheDays * 86400_000 });
   } catch (error) {
-    for (const item of transaction.reverse()) {
-      if (item.installed) await rm(item.target, { recursive: true, force: true }).catch(() => {});
-      if (item.hadTarget && await exists(item.backup)) await rename(item.backup, item.target).catch(() => {});
-    }
-    await rm(txnFile, { force: true }).catch(() => {});
-    await rm(stageDir, { recursive: true, force: true });
-    throw error;
+    process.emitWarning(`ModPack installed, cleanup failed: ${error.message}`);
   }
+  return { manifest, state, backupDir };
 }

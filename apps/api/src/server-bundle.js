@@ -1,10 +1,9 @@
-import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { mkdtemp } from 'node:fs/promises';
 import { remapOverlayEntry } from '../../updater/src/overlay.js';
 import { extractZipFile, writeStoredZipFromDir } from '../../updater/src/zip.js';
-import { PLATFORM_PLUGIN_MODS, platformPluginDownloads } from './protocol.js';
+import { artifactApproved, PLATFORM_PLUGIN_MODS, platformPluginDownloads } from './protocol.js';
 
 const PLUGIN_ID = 'mod-platform-server';
 const PLUGIN_ROOT = PLATFORM_PLUGIN_MODS[PLUGIN_ID].root;
@@ -20,7 +19,10 @@ export function serverBundleFileName(server, pack, packVersion) {
 
 export function serverModsForBundle(snapshot, release, { requireReview = false } = {}) {
   const fromPack = (release?.manifest?.mods || []).find((mod) => String(mod.id).toLowerCase() === PLUGIN_ID);
-  if (fromPack?.sha256) return [fromPack];
+  if (fromPack) {
+    const artifacts = [fromPack, ...(fromPack.overlays || [])];
+    return artifacts.every((item) => artifactApproved(snapshot, item.sha256, requireReview)) ? [fromPack] : [];
+  }
   const extra = platformPluginDownloads(snapshot, { requireReview }).find((item) => item.id === PLUGIN_ID);
   if (!extra) return [];
   const version = snapshot.mods?.[PLUGIN_ID]?.versions?.[extra.version];
@@ -35,6 +37,7 @@ export function serverModsForBundle(snapshot, release, { requireReview = false }
 
 export async function assembleServerModTree({ snapshot, release, objectDir, pluginConfig, requireReview = false }) {
   const mods = serverModsForBundle(snapshot, release, { requireReview });
+  if (!mods.length) throw Object.assign(new Error('No approved mod-platform-server plugin is available'), { code: 'VALIDATION' });
   const stageDir = await mkdtemp(path.join(os.tmpdir(), 'hordepin-server-bundle-'));
   try {
     for (const mod of mods) {
@@ -65,7 +68,14 @@ export async function assembleServerModTree({ snapshot, release, objectDir, plug
       }
     }
     const configDir = path.join(stageDir, PLUGIN_ROOT);
-    await mkdir(configDir, { recursive: true });
+    for (const file of ['ModInfo.xml', 'ModPlatform.Server.dll']) {
+      const info = await stat(path.join(configDir, file)).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (!info?.isFile() || !info.size) {
+        throw Object.assign(new Error(`Server plugin is missing ${PLUGIN_ROOT}/${file}`), { code: 'VALIDATION' });
+      }
+    }
     await writeFile(path.join(configDir, 'server.config.json'), `${JSON.stringify(pluginConfig, null, 2)}\n`);
     return stageDir;
   } catch (error) {

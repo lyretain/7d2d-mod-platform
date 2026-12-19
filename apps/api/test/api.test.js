@@ -52,6 +52,28 @@ test('publishes and verifies an immutable ModPack manifest', async (t) => {
   assert.equal(verifyManifest(manifest, signing.publicJwk().publicKey), false);
 });
 
+test('concurrent publications sign unique versions and chain from the live release despite history gaps', async (t) => {
+  const { base, store, signing } = await fixture(t);
+  await store.mutate((draft) => {
+    draft.packs.parallel = { id: 'parallel', gameVersion: '3.0', entries: [], latestReleaseId: 'first' };
+    draft.releases.first = { id: 'first', packId: 'parallel', packVersion: 1, manifest: { mods: [] } };
+    draft.releases.revoked = { id: 'revoked', packId: 'parallel', packVersion: 4, revokedAt: '2026-01-01' };
+  });
+  const headers = { authorization: 'Bearer test-admin-token-1234', 'content-type': 'application/json' };
+  const publish = () => jsonRequest(`${base}/api/v1/packs/parallel/releases`, { method: 'POST', headers, body: '{}' });
+  const releases = await Promise.all(Array.from({ length: 6 }, publish));
+  releases.sort((a, b) => a.packVersion - b.packVersion);
+  let previous = 'first';
+  for (const [index, release] of releases.entries()) {
+    assert.equal(release.packVersion, index + 5);
+    assert.equal(release.manifest.packVersion, release.packVersion);
+    assert.equal(verifyManifest(release.manifest, signing.publicJwk().publicKey), true);
+    assert.equal(release.previousReleaseId, previous);
+    previous = release.id;
+  }
+  assert.equal(store.snapshot().packs.parallel.latestReleaseId, previous);
+});
+
 test('major-range mods can join later 3.x packs but not the next major', async (t) => {
   const { base } = await fixture(t);
   const admin = { authorization: 'Bearer test-admin-token-1234', 'content-type': 'application/json' };
@@ -144,6 +166,29 @@ test('server-only and client-only mods publish with installSide and stay out of 
   assert.notEqual(rotatedConfig.ServerToken, host.token);
   assert.equal((await fetch(`${base}/api/v1/servers/${host.serverId}/assignment`, { headers: { authorization: `Bearer ${host.token}` } })).status, 401);
   await jsonRequest(`${base}/api/v1/servers/${host.serverId}/assignment`, { headers: { authorization: `Bearer ${rotatedConfig.ServerToken}` } });
+});
+
+test('missing and incomplete server plugins never rotate tokens or record a successful bundle', async (t) => {
+  const { base, store } = await fixture(t);
+  const headers = { authorization: 'Bearer test-admin-token-1234', 'content-type': 'application/json' };
+  const post = (route, body) => jsonRequest(`${base}/api/v1/${route}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  await post('packs', { id: 'no-plugin', name: 'Test', gameVersion: '3.0', entries: [] });
+  await post('packs/no-plugin/releases', {});
+  const host = await post('servers', { name: 'Host', packId: 'no-plugin' });
+  const url = `${base}/api/v1/servers/${host.serverId}`;
+  const bundle = () => fetch(`${url}/bundle`, { method: 'POST', headers, body: JSON.stringify({ rotateToken: true }) });
+  const missing = await bundle();
+  assert.equal(missing.status, 422);
+  assert.match(JSON.stringify(await missing.json()), /mod-platform-server/);
+  const archive = createStoredZip({ 'ModPlatformServer/ModInfo.xml': '<xml />' });
+  const artifactSha = sha256(archive);
+  await jsonRequest(`${base}/api/v1/artifacts/${artifactSha}`, { method: 'PUT', headers: { ...headers, 'content-type': 'application/zip' }, body: archive });
+  await post('mods', { id: 'mod-platform-server', name: 'Server', version: '1.0.0', artifactSha, installRoots: ['ModPlatformServer'] });
+  const incomplete = await bundle();
+  assert.equal(incomplete.status, 422);
+  assert.match(JSON.stringify(await incomplete.json()), /ModPlatform\.Server\.dll/);
+  await jsonRequest(`${url}/assignment`, { headers: { authorization: `Bearer ${host.token}` } });
+  assert.equal(store.snapshot().audit.some((item) => item.action === 'server.bundle'), false);
 });
 
 test('content slots attach overlays that publish into the release', async (t) => {

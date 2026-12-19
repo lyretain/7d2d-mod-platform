@@ -11,6 +11,8 @@ node_modules/
 **/bin/
 **/obj/
 coverage/
+apps/web/test-results/
+apps/web/playwright-report/
 dist/
 artifacts/
 .ci/

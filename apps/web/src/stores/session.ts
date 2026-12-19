@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { t } from '../i18n';
 
 export type User = {
@@ -43,8 +43,9 @@ export async function refreshSession() {
     session.user = me.user;
     session.ready = true;
     return true;
-  } catch {
-    localStorage.removeItem('modPlatformToken');
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) localStorage.removeItem('modPlatformToken');
+    else throw error;
     session.user = null;
     session.ready = true;
     return false;

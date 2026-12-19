@@ -54,6 +54,7 @@ export function createObjectStore({ dataDir, s3 = {}, cdnBaseUrl, publicBaseUrl,
   async function putLocal(sha, sourcePath) {
     await mkdir(localDir, { recursive: true });
     const target = path.join(localDir, sha);
+    if (path.resolve(sourcePath) === path.resolve(target)) return stat(target);
     try {
       await pipeline(createReadStream(sourcePath), createWriteStream(target, { flags: 'wx' }));
     } catch (error) {
@@ -66,29 +67,34 @@ export function createObjectStore({ dataDir, s3 = {}, cdnBaseUrl, publicBaseUrl,
     const key = objectKey(sha, s3.prefix);
     const endpoint = s3.endpoint.replace(/\/$/, '');
     const url = `${endpoint}/${s3.bucket}/${key}`;
-    const body = await import('node:fs/promises').then((fs) => fs.readFile(sourcePath));
     const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    const bodyHash = createHash('sha256').update(body).digest('hex');
+    // Both direct uploads and chunk assembly verify this content address before put().
+    const bodyHash = sha;
     const headers = {
       host: new URL(endpoint).host,
       'x-amz-date': now,
       'x-amz-content-sha256': bodyHash,
       'content-type': 'application/zip',
-      'content-length': String(size || body.length)
+      'content-length': String(size)
     };
     headers.authorization = s3Sign({ method: 'PUT', url, headers, bodyHash, accessKey: s3.accessKey, secretKey: s3.secretKey, region: s3.region || 'us-east-1' });
-    const response = await fetch(url, { method: 'PUT', headers, body });
-    if (!response.ok) throw new Error(`S3 PUT failed (${response.status})`);
-    return { size: body.length };
+    const body = createReadStream(sourcePath);
+    try {
+      const response = await fetch(url, { method: 'PUT', headers, body, duplex: 'half' });
+      await response.body?.cancel();
+      if (!response.ok) throw new Error(`S3 PUT failed (${response.status})`);
+    } finally {
+      body.destroy();
+    }
   }
 
   return {
     enabled,
     localDir,
     publicUrl,
-    async put(sha, sourcePath, size) {
+    async put(sha, sourcePath) {
       const local = await putLocal(sha, sourcePath);
-      if (enabled) await putS3(sha, sourcePath, size || local.size);
+      if (enabled) await putS3(sha, path.join(localDir, sha), local.size);
       return { sha256: sha, size: local.size, key: objectKey(sha, s3.prefix), stored: enabled ? 's3+local' : 'local' };
     },
     async stat(sha) {

@@ -1,7 +1,8 @@
-import { reactive } from 'vue';
+import { shallowReactive, watch } from 'vue';
 import { api } from '../api/client';
 import { t } from '../i18n';
 import { fail, ok } from '../lib/feedback';
+import { session } from './session';
 
 export type ContentItem = {
   id: string;
@@ -62,7 +63,7 @@ export type PackRow = {
   entries?: Array<{ modId: string; version: string; required?: boolean; contents?: Record<string, string[]> }>;
 };
 
-export const catalog = reactive({
+export const catalog = shallowReactive({
   mods: [] as ModRow[],
   packs: [] as PackRow[]
 });
@@ -71,26 +72,72 @@ export function packOptionLabel(pack: PackRow) {
   return `${pack.name || pack.id}${pack.packVersion != null ? ` · v${pack.packVersion}` : ''}`;
 }
 
-export async function loadMods(opts?: { silent?: boolean }) {
-  try {
-    const data = await api<{ mods: ModRow[] }>('/api/v1/mods');
-    catalog.mods = data.mods || [];
-    ok(data, t('mod.loaded'), opts?.silent);
-    return data;
-  } catch (error) {
-    fail(error);
-    return null;
+type LoadOptions = { silent?: boolean; force?: boolean };
+
+// Only coalesce concurrent reads. A refresh or a write must not join a read
+// started before the change, even when both use the same URL.
+function catalogLoader<T>(url: string, message: string, assign: (data: T | null) => void) {
+  let pending: Promise<T | null> | undefined;
+  let controller: AbortController | undefined;
+
+  function cancel() {
+    controller?.abort();
+    pending = undefined;
   }
+
+  function clear() {
+    cancel();
+    assign(null);
+  }
+
+  function load(opts?: LoadOptions) {
+    if (pending && opts?.silent && !opts.force) return pending;
+    controller?.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    pending = api<T>(url, { signal }).then((data) => {
+      if (signal.aborted) return null;
+      assign(data);
+      if (!opts?.silent) ok(data, t(message));
+      return data;
+    }).catch((error) => {
+      if (!signal.aborted) fail(error);
+      return null;
+    }).finally(() => {
+      if (!signal.aborted) pending = undefined;
+    });
+    return pending;
+  }
+  return { load, clear, cancel };
 }
 
-export async function loadPacks(opts?: { silent?: boolean }) {
-  try {
-    const data = await api<{ packs: PackRow[] }>('/api/v1/packs');
-    catalog.packs = data.packs || [];
-    ok(data, t('pack.loaded'), opts?.silent);
-    return data;
-  } catch (error) {
-    fail(error);
-    return null;
+const mods = catalogLoader<{ mods: ModRow[] }>('/api/v1/mods', 'mod.loaded', (data) => {
+  catalog.mods = data?.mods || [];
+});
+const packs = catalogLoader<{ packs: PackRow[] }>('/api/v1/packs', 'pack.loaded', (data) => {
+  catalog.packs = data?.packs || [];
+});
+export const loadMods = mods.load;
+export const loadPacks = packs.load;
+export const invalidatePacks = packs.clear;
+
+watch(() => session.user, () => {
+  mods.clear();
+  packs.clear();
+}, { flush: 'sync' });
+watch(() => session.user?.adultVerified, (verified) => {
+  // Keep the already-redacted dependency index during verification, but do
+  // not reuse an in-flight response generated with the old visibility.
+  if (verified) mods.cancel();
+  else mods.clear();
+}, { flush: 'sync' });
+
+export async function fetchMod(id: string, signal: AbortSignal) {
+  const url = `/api/v1/mods/${encodeURIComponent(id)}`;
+  const detail = await api<ModRow>(url, { signal });
+  // Current servers include the viewer-specific contents in the detail.
+  if (!signal.aborted && !Array.isArray(detail.contents) && detail.contentSlots?.length) {
+    detail.contents = (await api<{ contents: ContentItem[] }>(`${url}/contents`, { signal })).contents;
   }
+  return detail;
 }

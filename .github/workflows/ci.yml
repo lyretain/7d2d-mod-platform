@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -18,23 +21,56 @@ jobs:
         with:
           node-version: '22'
       - run: npm run check
-      - name: fail closed
-        if: failure()
+      - name: Build and type-check web
+        working-directory: apps/web
         run: |
-          echo "Tests failed; do not publish a production release."
-          exit 1
+          npm ci
+          npm run build
+          npm run typecheck
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+
+  plugin-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Run standalone plugin tests without game references
+        run: dotnet run --project plugins/tests/PackSync.Tests.csproj --configuration Release
+      - name: Test portable Windows launcher
+        run: node --test apps/launcher/test/portable-build.test.js
 
   mod-version:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     outputs:
       changed: ${{ steps.detect.outputs.changed }}
       version: ${{ steps.detect.outputs.version }}
+      compile: ${{ steps.inputs.outputs.compile }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
+      - id: inputs
+        name: Check plugin and game reference inputs across the whole push or PR
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # New branches, force pushes with a missing base, and manual runs build too.
+          if [[ -n "$BASE" ]] && git cat-file -e "$BASE^{commit}" 2>/dev/null &&
+             git diff --quiet "$BASE" HEAD -- plugins/ project-versions.json deploy/build-plugins.ps1 deploy/fetch-game-managed.ps1 .github/workflows/ci.yml; then
+            echo "compile=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "compile=true" >> "$GITHUB_OUTPUT"
+          fi
       - id: detect
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         shell: bash
         run: |
           set -euo pipefail
@@ -73,8 +109,53 @@ jobs:
             echo "Plugin version unchanged ($current); skipping Windows publish."
           fi
 
+  # Fork PRs still run plugin-tests; they must not require private game DLLs or secrets.
+  plugin-build:
+    needs: mod-version
+    if: >-
+      (needs.mod-version.outputs.compile == 'true' || needs.mod-version.outputs.changed == 'true') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Cache 7DTD managed references
+        uses: actions/cache@v4
+        with:
+          path: .ci/7dtd-managed
+          key: 7dtd-managed-${{ hashFiles('project-versions.json', 'deploy/fetch-game-managed.ps1') }}
+      - name: Fetch game references
+        shell: pwsh
+        env:
+          GAME_MANAGED_URL: ${{ secrets.GAME_MANAGED_URL }}
+        run: ./deploy/fetch-game-managed.ps1 -OutDir ".ci/7dtd-managed"
+      - name: Build client and server plugins
+        shell: pwsh
+        run: ./deploy/build-plugins.ps1 -GameManagedDir (Resolve-Path ".ci/7dtd-managed").Path
+      - name: Test packaged DLLs, game JSON reference and BouncyCastle license
+        shell: pwsh
+        run: |
+          $managed = (Resolve-Path ".ci/7dtd-managed").Path
+          $plugins = (Resolve-Path "artifacts/plugins").Path
+          dotnet run --project plugins/tests/PackSync.Tests.csproj -c Release "-p:GameManagedDir=$managed" "-p:PluginPackageDir=$plugins"
+      - name: Pass verified plugin outputs to publish
+        if: needs.mod-version.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-plugins-${{ github.sha }}
+          path: artifacts/plugins/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   publish:
-    needs: [test, mod-version]
+    needs: [test, plugin-tests, mod-version, plugin-build]
     if: needs.mod-version.outputs.changed == 'true'
     runs-on: windows-latest
     timeout-minutes: 120
@@ -94,7 +175,6 @@ jobs:
       PLATFORM_ORIGIN_PORT: ${{ vars.PLATFORM_ORIGIN_PORT }}
       PLATFORM_PUBLIC_HOST: ${{ vars.PLATFORM_PUBLIC_HOST }}
       PLATFORM_ORIGIN_INSECURE: ${{ vars.PLATFORM_ORIGIN_INSECURE }}
-      GAME_MANAGED_URL: ${{ secrets.GAME_MANAGED_URL }}
       PLATFORM_CF_SKIP_TOKEN: ${{ secrets.PLATFORM_CF_SKIP_TOKEN }}
       CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
@@ -103,22 +183,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - uses: actions/setup-dotnet@v4
+      - name: Download verified plugin outputs
+        uses: actions/download-artifact@v4
         with:
-          dotnet-version: '8.0.x'
-      - name: Cache 7DTD managed references
-        uses: actions/cache@v4
-        with:
-          path: .ci/7dtd-managed
-          key: 7dtd-managed-${{ hashFiles('project-versions.json') }}
-      - name: Fetch game references
-        shell: pwsh
-        run: |
-          ./deploy/fetch-game-managed.ps1 -OutDir ".ci/7dtd-managed"
-      - name: Build plugins
-        shell: pwsh
-        run: |
-          ./deploy/build-plugins.ps1 -GameManagedDir (Resolve-Path ".ci/7dtd-managed").Path
+          name: verified-plugins-${{ github.sha }}
+          path: artifacts/plugins/
       - name: Build launcher
         shell: pwsh
         run: ./deploy/build-launcher.ps1
@@ -139,6 +208,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLUGIN_VERSION: ${{ needs.mod-version.outputs.version }}
         run: |
           $ErrorActionPreference = 'Continue'
           $zips = @(Get-ChildItem -Path artifacts -File | Where-Object {
@@ -147,13 +217,13 @@ jobs:
           if (-not $zips.Count) { throw "No plugin ZIP was packed." }
           $files = @($zips | ForEach-Object { $_.FullName })
           $versions = Get-Content -LiteralPath project-versions.json -Raw | ConvertFrom-Json
-          $tag = "v${{ needs.mod-version.outputs.version }}"
-          $title = "Hordepin mods ${{ needs.mod-version.outputs.version }}"
+          $tag = "v$env:PLUGIN_VERSION"
+          $title = "Hordepin mods $env:PLUGIN_VERSION"
           $notes = @(
             'Official 7 Days to Die client and server plugin mods.',
             '',
-            "- Version: ${{ needs.mod-version.outputs.version }}",
-            "- Commit: ${{ github.sha }}",
+            "- Version: $env:PLUGIN_VERSION",
+            "- Commit: $env:GITHUB_SHA",
             "- Client game: $($versions.clientGameVersion)",
             "- Server game: $($versions.serverGameVersion) (Steam $($versions.steamBuildId))",
             '- Extract ModPlatformClient into %APPDATA%\7DaysToDie\Mods\',

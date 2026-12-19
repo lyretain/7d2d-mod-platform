@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api/client';
 import HierarchyItem from '../components/HierarchyItem.vue';
 import HierarchyShell from '../components/HierarchyShell.vue';
 import UiTable from '../components/UiTable.vue';
+import { useLatestRequest } from '../composables/useLatestRequest';
 import { i18n, t } from '../i18n';
 import { confirmAction, fail, ok } from '../lib/feedback';
 import { prettyBytes } from '../lib/format';
@@ -14,7 +15,7 @@ const route = useRoute();
 const router = useRouter();
 const stats = ref({ downloads: '—', bytes: '—', mods: '—', packs: '—', servers: '—', users: '—' });
 const tableTitle = ref('');
-const rows = ref<Record<string, unknown>[]>([]);
+const rows = shallowRef<Record<string, unknown>[]>([]);
 const cols = ref<string[]>([]);
 const auditAction = ref('');
 const reviewSha = ref('');
@@ -22,17 +23,20 @@ const launcherVersion = ref('');
 const launcherPlatform = ref('win32');
 const launcherSha = ref('');
 const launcherNotes = ref('');
-const launcherStatus = ref('');
+const launcherStatus = ref(t('ln.none'));
 const pauseReason = ref('');
-const paused = ref(false);
+const paused = ref<boolean | null>(null);
+const pauseText = computed(() => paused.value === null ? '—' : paused.value ? t('srv.pauseOn') : t('srv.pauseOff'));
+const sectionRequest = useLatestRequest();
+const stateRequest = useLatestRequest();
 
-const section = computed(() => String(route.params.section || 'overview'));
+const section = computed(() => sections.value.find(item => item.id === route.params.section)?.id || 'overview');
 const sections = computed(() => [
   { id: 'overview', title: t('ops.navOverview'), hint: t('ops.stats') },
-  ...(can('distribution.pause') ? [{ id: 'pause', title: t('ops.navPause'), hint: paused.value ? t('srv.pauseOn') : t('srv.pauseOff') }] : []),
+  ...(can('distribution.pause') ? [{ id: 'pause', title: t('ops.navPause'), hint: pauseText.value }] : []),
   { id: 'reviews', title: t('ops.navReviews'), hint: t('ops.reviews') },
   { id: 'matrix', title: t('ops.navMatrix'), hint: t('ops.matrix') },
-  { id: 'users', title: t('ops.navUsers'), hint: t('ops.usersTitle') },
+  ...(can('users.manage') ? [{ id: 'users', title: t('ops.navUsers'), hint: t('ops.usersTitle') }] : []),
   { id: 'sessions', title: t('ops.navSessions'), hint: t('ops.sessionsTitle') },
   { id: 'audit', title: t('ops.navAudit'), hint: t('ops.audit') },
   ...(can('platform.manage') ? [{ id: 'launcher', title: t('ops.navLauncher'), hint: t('ln.title') }] : [])
@@ -52,9 +56,18 @@ function selectSection(id: string) {
   if (route.params.section !== id) router.push(`/ops/${id}`);
 }
 
-async function loadStats(opts?: { silent?: boolean }) {
+async function readSection<T>(path: string, apply: (data: T) => void, quiet = false) {
+  const signal = sectionRequest.begin();
   try {
-    const data = await api<any>('/api/v1/admin/stats');
+    const data = await api<T>(path, { signal });
+    if (!signal.aborted) apply(data);
+  } catch (error) {
+    if (!signal.aborted && !quiet) fail(error);
+  }
+}
+
+function loadStats() {
+  return readSection<Record<string, any>>('/api/v1/admin/stats', (data) => {
     stats.value = {
       downloads: String(data.downloads ?? '—'),
       bytes: prettyBytes(data.bytes || 0),
@@ -63,71 +76,60 @@ async function loadStats(opts?: { silent?: boolean }) {
       servers: String(data.servers ?? '—'),
       users: String(data.users ?? '—')
     };
-    if (data.topArtifacts) setTable(data.topArtifacts, ['sha256', 'count'], t('ops.hot'));
-    ok(data, t('ops.loadedStats'), opts?.silent);
-  } catch (error) {
-    fail(error);
-  }
+    if (!tableTitle.value) {
+      setTable(data.topArtifacts, ['sha256', 'count'], t('ops.hot'));
+      ok(data, t('ops.loadedStats'), true);
+    }
+  });
 }
 
-async function loadReviews() {
-  try {
-    const data = await api<{ reviews: Record<string, unknown>[] }>('/api/v1/reviews');
+function loadReviews() {
+  return readSection<{ reviews: unknown[] }>('/api/v1/reviews', (data) => {
     setTable(data.reviews, ['sha256', 'fileName', 'status', 'size', 'createdAt'], t('ops.reviews'));
     ok(data, t('ops.loadedReviews'));
-  } catch (error) {
-    fail(error);
-  }
+  });
 }
 
-async function loadMatrix() {
-  try {
-    const data = await api<{ rows: Record<string, unknown>[]; block?: { blocked?: boolean } }>('/api/v1/diagnostics/matrix');
-    setTable(data.rows, ['gameVersion', 'mod', 'events', 'failCount', 'successCount', 'crashRate', 'conclusion'], data.block?.blocked ? t('ops.matrixBlocked') : t('ops.matrix'));
+function loadMatrix() {
+  return readSection<{ rows: unknown[]; block?: { blocked?: boolean; alert?: boolean } }>('/api/v1/diagnostics/matrix', (data) => {
+    const title = data.block?.blocked ? 'ops.matrixBlocked' : data.block?.alert ? 'ops.matrixAlert' : 'ops.matrix';
+    setTable(data.rows, ['gameVersion', 'mod', 'events', 'failCount', 'successCount', 'crashRate', 'conclusion'], t(title));
     ok(data, t('ops.loadedMatrix'));
-  } catch (error) {
-    fail(error);
-  }
+  });
 }
 
-async function loadUsers() {
-  try {
-    const data = await api<{ users: Record<string, unknown>[] }>('/api/v1/users');
+function loadUsers() {
+  return readSection<{ users: unknown[] }>('/api/v1/users', (data) => {
     setTable(data.users, ['username', 'role', 'totpEnabled', 'disabledAt', 'createdAt'], t('ops.usersTitle'));
     ok(data, t('ops.loadedUsers'));
-  } catch (error) {
-    fail(error);
-  }
+  });
 }
 
-async function loadSessions() {
-  try {
-    const data = await api<{ sessions: Record<string, unknown>[] }>('/api/v1/sessions');
+function loadSessions() {
+  return readSection<{ sessions: unknown[] }>('/api/v1/sessions', (data) => {
     setTable(data.sessions, ['userId', 'createdAt', 'expiresAt'], t('ops.sessionsTitle'));
     ok(data, t('ops.loadedSessions'));
-  } catch (error) {
-    fail(error);
-  }
+  });
 }
 
 async function loadState() {
+  const signal = stateRequest.begin();
   try {
-    const data = await api('/api/v1/admin/state');
+    const data = await api('/api/v1/admin/state', { signal });
+    if (signal.aborted) return;
     setTable([], [], t('ops.stateTitle'));
     ok(data, t('ops.loadedState'));
   } catch (error) {
-    fail(error);
+    if (!signal.aborted) fail(error);
   }
 }
 
-async function loadAudit() {
-  try {
-    const data = await api<{ audit: Record<string, unknown>[] }>(`/api/v1/admin/audit${auditAction.value ? `?action=${encodeURIComponent(auditAction.value)}` : ''}`);
+function loadAudit() {
+  const path = `/api/v1/admin/audit${auditAction.value ? `?action=${encodeURIComponent(auditAction.value)}` : ''}`;
+  return readSection<{ audit: unknown[] }>(path, (data) => {
     setTable(data.audit, ['at', 'actor', 'action', 'target'], t('ops.audit'));
     ok(data, t('ops.loadedAudit'));
-  } catch (error) {
-    fail(error);
-  }
+  });
 }
 
 function launcherStatusText(channels: Record<string, any>) {
@@ -136,9 +138,8 @@ function launcherStatusText(channels: Record<string, any>) {
   return items.map((item) => t('ln.current', { platform: item.platform, version: item.version })).join(' · ');
 }
 
-async function loadLauncher(opts?: { silent?: boolean }) {
-  try {
-    const data = await api<{ channels?: Record<string, any> }>('/api/v1/admin/launcher');
+function loadLauncher(opts?: { silent?: boolean }) {
+  return readSection<{ channels?: Record<string, any> }>('/api/v1/admin/launcher', (data) => {
     launcherStatus.value = launcherStatusText(data.channels || {});
     const current = data.channels?.[launcherPlatform.value];
     if (current && !current.revokedAt) {
@@ -146,9 +147,7 @@ async function loadLauncher(opts?: { silent?: boolean }) {
       if (!launcherSha.value) launcherSha.value = current.sha256 || '';
     }
     if (!opts?.silent) ok(data, t('ln.loaded'));
-  } catch (error) {
-    if (!opts?.silent) fail(error);
-  }
+  }, opts?.silent);
 }
 
 async function publishLauncher() {
@@ -165,7 +164,7 @@ async function publishLauncher() {
       })
     });
     ok(result, t('ln.published'));
-    await loadLauncher({ silent: true });
+    if (section.value === 'launcher') await loadLauncher({ silent: true });
   } catch (error) {
     fail(error);
   }
@@ -179,7 +178,7 @@ async function revokeLauncher() {
       body: JSON.stringify({ platform: launcherPlatform.value, confirmToken: token })
     });
     ok(result, t('ln.revoked'));
-    await loadLauncher({ silent: true });
+    if (section.value === 'launcher') await loadLauncher({ silent: true });
   } catch (error) {
     fail(error);
   }
@@ -192,19 +191,16 @@ async function approveReview() {
       body: JSON.stringify({ status: 'approved', licenseConfirmed: true })
     });
     ok(result, t('ops.approved'));
-    await loadReviews();
+    if (section.value === 'reviews') await loadReviews();
   } catch (error) {
     fail(error);
   }
 }
 
-async function loadPauseState() {
-  try {
-    const status = await api<{ distributionPaused?: boolean }>('/status');
+function loadPauseState() {
+  return readSection<{ distributionPaused?: boolean }>('/status', (status) => {
     paused.value = Boolean(status.distributionPaused);
-  } catch {
-    /* keep last known */
-  }
+  }, true);
 }
 
 async function pause(next: boolean) {
@@ -215,7 +211,8 @@ async function pause(next: boolean) {
       body: JSON.stringify({ paused: next, reason: pauseReason.value || undefined, confirmToken: token })
     });
     ok(result, next ? t('srv.paused') : t('srv.resumed'));
-    await loadPauseState();
+    if (section.value === 'pause') await loadPauseState();
+    else paused.value = null;
   } catch (error) {
     fail(error);
   }
@@ -228,28 +225,19 @@ function pickRow(row: Record<string, unknown>) {
   }
 }
 
-async function loadSection(id: string) {
-  if (id === 'overview') await loadStats({ silent: true });
+watch(section, async (id) => {
+  sectionRequest.cancel();
+  stateRequest.cancel();
+  setTable([], [], '');
+  if (id === 'overview') await loadStats();
+  else if (id === 'pause' && can('distribution.pause')) await loadPauseState();
   else if (id === 'reviews') await loadReviews();
   else if (id === 'matrix') await loadMatrix();
   else if (id === 'users') await loadUsers();
   else if (id === 'sessions') await loadSessions();
   else if (id === 'audit') await loadAudit();
   else if (id === 'launcher' && can('platform.manage')) await loadLauncher({ silent: true });
-}
-
-watch(section, (id) => {
-  loadSection(id);
 }, { immediate: true });
-
-onMounted(async () => {
-  tableTitle.value = t('ops.data');
-  launcherStatus.value = t('ln.none');
-  await Promise.all([
-    loadPauseState(),
-    can('platform.manage') ? loadLauncher({ silent: true }) : Promise.resolve()
-  ]);
-});
 </script>
 
 <template>
@@ -291,7 +279,7 @@ onMounted(async () => {
         <p class="mb-3 text-theme-xs font-medium uppercase tracking-wide text-gray-400">{{ t('ops.navPause') }}</p>
         <p class="mb-3 text-sm text-gray-500">{{ t('srv.pauseHint') }}</p>
         <p class="rounded-lg px-3 py-2 text-sm" :class="paused ? 'bg-error-500/10 text-error-500' : 'bg-success-500/10 text-success-500'">
-          {{ paused ? t('srv.pauseOn') : t('srv.pauseOff') }}
+          {{ pauseText }}
         </p>
         <label class="field">{{ t('srv.pauseReason') }}</label>
         <input v-model="pauseReason" class="input" :placeholder="t('srv.phReason')">
@@ -307,7 +295,7 @@ onMounted(async () => {
         <input v-model="reviewSha" class="input" :placeholder="t('ops.phSha')">
         <div class="mt-3 flex flex-wrap gap-2">
           <button type="button" class="btn-secondary" @click="loadReviews">{{ t('ops.reviews') }}</button>
-          <button type="button" class="btn-ok" @click="approveReview">{{ t('ops.approve') }}</button>
+          <button v-if="can('review.approve')" type="button" class="btn-ok" @click="approveReview">{{ t('ops.approve') }}</button>
         </div>
         <p class="mt-3 text-theme-xs text-gray-500">{{ t('ops.pickSha') }}</p>
         <UiTable class="mt-3" :rows="rows" :cols="cols.length ? cols : ['id']" @pick="pickRow" />

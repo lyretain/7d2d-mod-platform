@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Runtime.Serialization.Json;
 
 namespace ModPlatform.Shared
@@ -44,17 +43,16 @@ namespace ModPlatform.Shared
             foreach (var root in roots.Values)
             {
                 if (root == null) continue;
-                var side = string.IsNullOrWhiteSpace(root.InstallSide) ? "both" : root.InstallSide.Trim().ToLowerInvariant();
-                if (side != "both") continue;
-                if (!string.IsNullOrEmpty(root.Sha256)) shas.Add(root.Sha256.Trim().ToLowerInvariant());
+                var side = (root.InstallSide ?? "").Trim().ToLowerInvariant();
+                if (side == "server" || side == "client") continue;
+                shas.Add(root.Sha256);
                 if (root.Overlays == null) continue;
                 foreach (var overlay in root.Overlays)
                 {
-                    if (overlay == null || string.IsNullOrEmpty(overlay.Sha256)) continue;
-                    shas.Add(overlay.Sha256.Trim().ToLowerInvariant());
+                    if (overlay != null) shas.Add(overlay.Sha256);
                 }
             }
-            return string.Join(",", shas.Where(value => !string.IsNullOrEmpty(value)).Distinct().OrderBy(value => value, StringComparer.Ordinal));
+            return HandshakeFingerprint.FromHashes(shas);
         }
 
         public static string ReadReconnectAddress(string modsDirectory)

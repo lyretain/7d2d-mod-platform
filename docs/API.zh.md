@@ -4,11 +4,13 @@
 
 [English](API.md) · [简体中文](API.zh.md)
 
-管理员接口必须携带：
+初始化后，用户和管理员接口使用具有相应权限的登录会话：
 
 ```http
-Authorization: Bearer <ADMIN_TOKEN>
+Authorization: Bearer <SESSION_TOKEN>
 ```
+
+`ADMIN_TOKEN` 用于初始化。服务端令牌接口使用 `Authorization: Bearer <ServerToken>`，令牌签发时只显示一次，轮换前可重复使用。
 
 ## 接口一览
 
@@ -18,7 +20,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 | GET | `/health/live` | 公开 | 存活检查 |
 | GET | `/health/ready` | 公开 | 就绪检查（数据库、对象存储、签名） |
 | GET | `/status` | 公开 | 维护公告、停发状态，以及是否已完成初始化 |
-| POST | `/api/v1/setup` | 引导令牌 | 未初始化时创建首位社区管理员 |
+| POST | `/api/v1/setup` | 引导令牌 | 未初始化时创建首位超级管理员 |
 | GET | `/metrics` | 登录用户 | 请求量、延迟、登录失败、崩溃率 |
 | GET | `/api/v1/public-key` | 公开 | 获取 Ed25519 公钥和钥匙环 |
 | POST | `/api/v1/auth/register` | 公开 | 注册普通用户；携带社区/开发者邀请码则获得对应角色 |
@@ -43,7 +45,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 | GET | `/api/v1/reviews` | 登录用户 | 上传审核列表 |
 | POST | `/api/v1/reviews/{sha256}` | 管理员 | 审核、确认许可证 |
 | POST | `/api/v1/bans` | 管理员 | 封禁文件哈希 |
-| GET | `/api/v1/diagnostics/matrix` | 登录用户 | 兼容性矩阵与崩溃率熔断 |
+| GET | `/api/v1/diagnostics/matrix` | 登录用户 | 兼容性矩阵、崩溃率告警和手动停发状态 |
 | POST | `/api/v1/diagnostics/fingerprints/{id}/dismiss` | 管理员 | 解除误报 |
 | DELETE | `/api/v1/diagnostics` | 登录用户 | 删除诊断数据 |
 | POST | `/api/v1/admin/gc` | 管理员 | 清理无引用对象和过期诊断 |
@@ -75,7 +77,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 | DELETE | `/api/v1/contents/{id}` | 作者或开发者 | 删除一条内容 |
 | POST | `/api/v1/packs` | 管理员 | 创建或更新 ModPack 草稿 |
 | POST | `/api/v1/packs/{id}/releases` | 管理员 | 发布签名版本 |
-| POST | `/api/v1/servers` | 登录用户 | 登记游戏服务器；普通用户必须填写公开地址 |
+| POST | `/api/v1/servers` | 登录用户 | 登记游戏服务器；公开地址可选 |
 | GET | `/api/v1/admin/state` | 管理员 | 查看平台状态 |
 | GET | `/api/v1/packs/{id}/releases` | 登录用户 | 列出 Release，并提示回滚可能影响存档 |
 | POST | `/api/v1/packs/{id}/releases/{releaseId}/revoke` | 管理员 | 吊销 Release |
@@ -87,6 +89,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 | POST | `/api/v1/admin/distribution` | 超级管理员 / 社区管理员 | 紧急停止或恢复全平台分发 |
 | GET | `/api/v1/admin/audit` | 登录用户 | 所有写操作审计；可用 `?action=` `?actor=` `?from=` `?to=` `?limit=` 过滤 |
 | POST | `/api/v1/servers/{id}/sync-status` | 服务端令牌 | 上报同步状态 |
+| PUT | `/api/v1/servers/{id}/addresses` | 服务端令牌 | 合并上报的监听地址 |
 | GET | `/api/v1/diagnostics/summary` | 登录用户 | 查看故障聚合结果 |
 | GET | `/api/v1/public/packs/{id}/latest` | 公开 | 获取最新签名 manifest |
 | GET | `/api/v1/public/launcher/latest?platform=win32` | 公开 | 获取已签名的启动器自更新 manifest |
@@ -113,7 +116,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 }
 ```
 
-`POST /api/v1/setup` 只允许调用一次。成功后首位账户为管理员，引导令牌默认停用。
+`POST /api/v1/setup` 只允许调用一次。成功后首位账户为超级管理员，引导令牌默认停用。
 
 ## 邀请注册与登录
 
@@ -121,7 +124,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 
 ```json
 {
-  "role": "admin",
+  "role": "developer",
   "maxUses": 1,
   "expiresInHours": 168
 }
@@ -165,7 +168,7 @@ Mod 与内容条目可设 `r18: true`。工坊列表带 `r18`、`r18ContentCount
 ```http
 PUT /api/v1/artifacts/<sha256>
 Content-Type: application/zip
-Authorization: Bearer <ADMIN_TOKEN>
+Authorization: Bearer <SESSION_TOKEN>
 ```
 
 更大的文件请走切片，以绕过 Cloudflare 单次 100MB 限制。默认块大小 8MiB，必须在 256KiB～32MiB 之间。同一 SHA-256 / 大小 / 块大小的未过期会话会复用，已成功的切片不会重传：
@@ -210,7 +213,7 @@ POST /api/v1/artifacts/<sha256>/uploads/<uploadId>/complete
 
 `mod-platform-client` 和 `mod-platform-server` 是平台插件保留 ID，只有 `platform.manage`（超级管理员 / CI）可以登记。Pack 同步可以更新对应的 `ModPlatformClient` / `ModPlatformServer` 目录；其它 Pack 仍不能覆盖这两个根目录。
 
-`dependsOn` 是已登记的前置 Mod ID 列表。创建或发布 Pack 时会自动展开这些前置（含传递依赖）写入 `entries`，更新器会一起下载。前置排在依赖它们的 Mod 前面。
+`dependsOn` 是已登记的前置 Mod ID 列表。创建草稿、预览和发布都会展开传递依赖，前置排在依赖它们的 Mod 前面。显式指定的前置版本、`required` 和 `contents` 不受输入顺序影响。重复条目、循环依赖或指定不存在的版本会返回 `422 VALIDATION`，不会自动改用其他版本。
 
 `contentSlots` 是安装目录下的可选子目录，例如 `Z_CustomAvatars` 上的 `Avatars`、`Dances`。上传 ZIP 后也会根据子目录和 ModInfo 介绍给出建议。内容是面向该 Mod 的可复用目录，不再是「每槽一份 ZIP」：
 
@@ -233,7 +236,7 @@ Pack 的 `entries[]` 可带 `contents: { [slotId]: contentId[] }`。未勾选的
 ```json
 {
   "name": "正式服务器 ModPack",
-  "gameVersion": "3.0.1-b4",
+  "gameVersion": "3.5.0",
   "entries": [
     {
       "modId": "example-vehicles",
@@ -247,19 +250,19 @@ Pack 的 `entries[]` 可带 `contents: { [slotId]: contentId[] }`。未勾选的
 }
 ```
 
-如果 Mod 版本声明了兼容游戏版本，而 Pack 的游戏版本不在范围内，后台会拒绝创建。当前客户端与服务端版本串 `3.5.0`（以及可能出现的专用服串 `3.50.0`）会按同一游戏 Build 处理；上一版的 `3.4.0` / `3.40.0` 对、`3.3.0` / `3.30.0` 对、`3.2.0` / `3.20.0` 对和 `3.1.0` / `3.10.14` 对仍会映射。`gameVersionRange` 为 `major`（泛版本）时，声明 `3.0` 可打进 `3.5.0` 的 Pack，但不能打进 `4.0`。未勾选时仍按精确匹配。
+当前客户端和服务端目标为 `V 3.5.0`（Steam Build `27246757`）。精确匹配时，`3.20.0` 视为 `3.2.0` 的别名，`3.10.14` 视为 `3.1.0` 的别名。设 `gameVersionRange: "major"` 时，声明 `3.0` 的 Mod 可加入 `3.5.0` 的 Pack，但不能加入 `4.0`。Pack 游戏版本不在 Mod 声明的兼容范围内时，后台会拒绝创建。版本匹配不代表已通过实机验收。
 
 ## 发布 ModPack
 
 ```http
 POST /api/v1/packs/production-pack/releases
-Authorization: Bearer <ADMIN_TOKEN>
+Authorization: Bearer <SESSION_TOKEN>
 Content-Type: application/json
 
 {}
 ```
 
-发布后生成不可变 manifest，并使用 Ed25519 签名。修改草稿不会改变以前发布的 release。
+发布时在同一次串行写入中分配 `packVersion`（该 Pack 已记录的最大版本号加一）、用 Ed25519 签署不可变 manifest 并更新最新 Release。修改草稿不会影响历史版本。即使基础 Mod 版本不变，overlay 的 ID、路径、SHA-256 或合并顺序变化也会计入草稿 `previewDiff` 和发布 `diff`。
 
 ## 注册游戏服务器
 
@@ -273,9 +276,23 @@ Content-Type: application/json
 
 `publicAddress` 仍可用，表示单条地址。地址可选；解析和握手优先使用 `serverId`。`GET /api/v1/public/servers/resolve?serverId=` 或 `?address=` 均可。多台服可以登记相同局域网地址。服务端插件用令牌 `PUT /api/v1/servers/:id/addresses` 合并当前监听地址。
 
-响应中的 `config` 与插件 `server.config.json` 字段一致（`BaseUrl`、`ServerId`、`ServerToken`、`GameVersion`、`RefreshSeconds`、`HandshakeTimeoutSeconds`）。令牌只返回一次，应立即覆盖到插件目录。丢失后可用 `POST /api/v1/servers/{id}/reset-token` 重新签发（权限与更新/删除相同），旧令牌立即失效。
+响应中的 `config` 与插件 `server.config.json` 字段一致（`BaseUrl`、`ServerId`、`ServerToken`、`GameVersion`、`RefreshSeconds`、`HandshakeTimeoutSeconds`、`AutoSync`、`AutoRestart`），请妥善保存。丢失后可用 `POST /api/v1/servers/{id}/reset-token` 重新签发（权限与更新/删除相同），旧令牌立即失效。
 
-`POST /api/v1/servers/{id}/bundle` 返回 `application/zip`，解压到专用服 `Mods` 目录即可。只含 `ModPlatformServer`（已发布的官方服务端插件，以及与登记时字段相同的 `server.config.json`）。Pack 里其它订阅模组不打进包，由服务端插件启动后自动下载。页面上还有令牌时传 `{ "token": "<当前 ServerToken>" }`；否则传 `{ "rotateToken": true }` 会签发新令牌（旧令牌立即失效）。同一份 JSON 也会放在 `x-server-config` 响应头（base64url）。主人可下载自己的服，社区管理员可下载任意服。
+### 服主下载服务端插件包
+
+服主或具有 `server.manage` 权限的用户可调用 `POST /api/v1/servers/{id}/bundle`，传 `{ "token": "<当前 ServerToken>" }`；丢失令牌时传 `{ "rotateToken": true }`。优先使用当前有效 Release 指定的 `mod-platform-server`，未指定时才查找最新可用的官方插件。指定版本不符合分发要求时不会自动替换版本。
+
+- `200 application/zip`：解压到专用服的 `Mods` 目录。仅包含 `ModPlatformServer` 及其生成的 `server.config.json`，其他适用模组可由插件启动后下载。`x-server-config` 响应头以 base64url 编码返回同一份含令牌的 JSON，注意保密。
+- `422 VALIDATION`：无有效 Release、无可用服务端插件，或插件不完整（`ModPlatformServer` 下的 `ModInfo.xml` 或 `ModPlatform.Server.dll` 缺失或为空）。未请求轮换且令牌缺失或无效也会返回 422。
+- `409 CONFLICT`：构建期间服主、令牌、Pack 绑定、游戏版本、当前 Release 或选用的插件发生变化。请刷新服务器状态后重试。
+
+仅在 ZIP 构建完成且最终状态复核通过后、开始发送响应前，才提交令牌轮换并写入 `server.bundle` 成功审计。构建失败或发生冲突时，本次请求不会轮换令牌。
+
+### HTTP 握手 v1
+
+`POST /api/v1/public/handshakes` 提交 `serverId` 或 `address`、`playerIds` 和 `hello`（请求体上限 32 KiB）。`202` 返回 `serverId` 和 `expiresAt`，仅表示已暂存，不代表允许进服。专用服可在两分钟内向 `/api/v1/servers/{id}/pending-handshake/claim` 提交 `playerIds`。匹配任意一个 ID 即消费该 hello 的所有别名；未找到、已过期或已认领均返回 `404 HANDSHAKE_NOT_FOUND`。
+
+插件依据 `GET /api/v1/servers/{id}/assignment` 返回的策略核对 hello。API 的 `acceptingPlayers` 不能代替本地同步和重启检查。`hello.artifactFingerprint` 只统计 `both` 模组及其 overlay。没有共享制品时必须传 `""`，不能省略或填 `null`。规范列表超过 4096 个字符时，发送 `sha256:` 加完整列表 UTF-8 字节的 SHA-256 小写十六进制摘要，不得截断。详见 [协议 v1](PROTOCOL.zh.md)。
 
 ## 上传诊断信息
 
@@ -283,7 +300,7 @@ Content-Type: application/json
 {
   "sessionId": "uuid",
   "side": "client",
-  "gameVersion": "3.0.1-b4",
+  "gameVersion": "3.5.0",
   "packId": "production-pack",
   "packVersion": 3,
   "stage": "game_startup",
@@ -296,3 +313,8 @@ Content-Type: application/json
 ```
 
 后台会再次删除凭据、IP、用户主目录和玩家平台 ID，并根据游戏版本、异常类型、规范化堆栈和 ModPack 生成故障指纹。
+
+`GET /api/v1/diagnostics/matrix` 返回 `rows` 和全平台的 `block`。`block.samples` 只统计成功和崩溃样本，`block.rate` 为崩溃数除以样本数（无样本时为零）。`exceptionType: "Success"` 或阶段为 `successful_session`、`plugin_initialized`、`pack_sync_ok`、`pack_sync_current` 时计为成功。其余事件中只有 `unhandled_exception`、`unobserved_task` 和 `crash` 计为崩溃。`pack_sync_failed` 属于同步失败，不算崩溃。
+
+- `block.alert` 表示样本数达到 `CRASH_RATE_MIN_SAMPLES`（默认 8），且崩溃率达到或超过 `CRASH_RATE_BLOCK_THRESHOLD`（默认 0.35）。只有新事件使告警从 `false` 变为 `true` 时，才向 `ALERT_WEBHOOK_URL` 发送 `crash-rate` Webhook；持续超阈值不会重复发送。
+- `block.blocked` 表示实际手动停发状态（`settings.distributionPaused`），由 `POST /api/v1/admin/distribution` 控制。诊断事件不会自动停发或恢复分发。

@@ -3,7 +3,9 @@ param(
   [string]$Configuration = "Release",
   [string]$SteamBuildId = "",
   [string]$ClientGameVersion = "",
-  [string]$ServerGameVersion = ""
+  [string]$ServerGameVersion = "",
+  [string]$OutDir = "",
+  [string]$CscPath = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -13,10 +15,13 @@ $protocolVersion = [int]$projectVersions.protocolVersion
 if (-not $ClientGameVersion) { $ClientGameVersion = [string]$projectVersions.clientGameVersion }
 if (-not $ServerGameVersion) { $ServerGameVersion = [string]$projectVersions.serverGameVersion }
 if (-not $SteamBuildId) { $SteamBuildId = [string]$projectVersions.steamBuildId }
-$output = Join-Path $root "artifacts\plugins"
+$GameManagedDir = (Resolve-Path -LiteralPath $GameManagedDir).Path
+foreach ($dll in @("Assembly-CSharp.dll", "LogLibrary.dll", "UnityEngine.CoreModule.dll", "Newtonsoft.Json.dll")) {
+  if (!(Test-Path -LiteralPath (Join-Path $GameManagedDir $dll) -PathType Leaf)) { throw "Missing game reference: $GameManagedDir\$dll" }
+}
+$output = if ($OutDir) { [IO.Path]::GetFullPath($OutDir) } else { Join-Path $root "artifacts\plugins" }
 $serverOutput = Join-Path $output "ModPlatformServer"
 $clientOutput = Join-Path $output "ModPlatformClient"
-New-Item -ItemType Directory -Force -Path $serverOutput,$clientOutput | Out-Null
 
 if (-not $SteamBuildId) {
   $manifest = Join-Path (Split-Path (Split-Path $GameManagedDir -Parent) -Parent) "..\..\appmanifest_251570.acf"
@@ -34,20 +39,22 @@ if (-not $SteamBuildId) {
 }
 if (-not $SteamBuildId) { throw "SteamBuildId is not configured in project-versions.json or the command line." }
 
-$identity = @"
-namespace ModPlatform.Shared
-{
-    public static class PluginIdentity
-    {
-        public const string PluginVersion = "$pluginVersion";
-        public const int ProtocolVersion = $protocolVersion;
-        public const string TargetClientGameVersion = "$ClientGameVersion";
-        public const string TargetServerGameVersion = "$ServerGameVersion";
-        public const string TargetSteamBuild = "$SteamBuildId";
-    }
+# The tracked source may have local edits. Refuse inconsistent packages without
+# ever regenerating it, including when CLI overrides were supplied.
+$identity = Get-Content -LiteralPath (Join-Path $root "plugins\shared\PluginIdentity.cs") -Raw
+$expected = @{
+  PluginVersion = "`"$pluginVersion`""
+  ProtocolVersion = "$protocolVersion"
+  TargetClientGameVersion = "`"$ClientGameVersion`""
+  TargetServerGameVersion = "`"$ServerGameVersion`""
+  TargetSteamBuild = "`"$SteamBuildId`""
 }
-"@
-Set-Content -LiteralPath (Join-Path $root "plugins\shared\PluginIdentity.cs") -Value $identity -Encoding UTF8
+foreach ($key in $expected.Keys) {
+  $value = [regex]::Escape($expected[$key])
+  if ($identity -cnotmatch "(?m)^\s*public\s+const\s+(?:int|string)\s+$key\s*=\s*$value\s*;") {
+    throw "PluginIdentity.cs disagrees with project-versions.json or CLI overrides: $key. Update the declarations explicitly."
+  }
+}
 
 # Bump pluginVersion in project-versions.json and plugins/*/ModInfo.xml to trigger the Windows CI publish on main.
 $commonVersionInfo = @{
@@ -63,48 +70,66 @@ $serverVersionInfo = $commonVersionInfo.Clone()
 $serverVersionInfo["targetSide"] = "server"
 $serverVersionInfo["targetGameVersion"] = $ServerGameVersion
 
-if (Get-Command dotnet -ErrorAction SilentlyContinue) {
-  dotnet build "$root\plugins\server\ModPlatform.Server.csproj" -c $Configuration -p:GameManagedDir="$GameManagedDir"
-  if ($LASTEXITCODE -ne 0) { throw "Server plugin compilation failed." }
-  dotnet build "$root\plugins\client\ModPlatform.Client.csproj" -c $Configuration -p:GameManagedDir="$GameManagedDir"
-  if ($LASTEXITCODE -ne 0) { throw "Client plugin compilation failed." }
-  function LatestPluginDll($searchRoot, $name) {
-    $matches = @(Get-ChildItem $searchRoot -Recurse -Filter $name)
-    $preferred = @($matches | Where-Object { $_.DirectoryName -match 'netstandard2\.1' } | Sort-Object LastWriteTime -Descending)
-    if ($preferred.Count) { return $preferred[0] }
-    return $matches | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$build = Join-Path ([IO.Path]::GetTempPath()) ("modplatform-build-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $build | Out-Null
+try {
+  if (!$CscPath -and (Get-Command dotnet -ErrorAction SilentlyContinue) -and (dotnet --list-sdks | Where-Object { $_ -match '^(\d+)\.' -and [int]$Matches[1] -ge 8 })) {
+    foreach ($side in @("Server", "Client")) {
+      dotnet build "$root\plugins\$($side.ToLowerInvariant())\ModPlatform.$side.csproj" -c $Configuration --artifacts-path $build "-p:GameManagedDir=$GameManagedDir"
+      if ($LASTEXITCODE -ne 0) { throw "$side plugin compilation failed." }
+    }
+    function BuiltDll($project) {
+      $files = @(Get-ChildItem -LiteralPath "$build\bin\$project" -Recurse -File -Filter "$project.dll")
+      if ($files.Count -ne 1) { throw "Expected one freshly built $project.dll in $build" }
+      return $files[0].FullName
+    }
+    $sharedDll = BuiltDll "ModPlatform.Shared"
+    $serverDll = BuiltDll "ModPlatform.Server"
+    $clientDll = BuiltDll "ModPlatform.Client"
+    $cryptoDll = Join-Path (Split-Path $sharedDll) "BouncyCastle.Cryptography.dll"
+    $license = Join-Path (Split-Path $sharedDll) "BouncyCastle.Cryptography.LICENSE.md"
+  } else {
+    # Requires modern Roslyn, the complete game Managed folder, and a restored package.
+    # Framework v4's inbox C# compiler cannot compile this project's language features.
+    if (!$CscPath) { $CscPath = (Get-Command csc.exe -ErrorAction SilentlyContinue).Source }
+    if (!$CscPath -or !(Test-Path -LiteralPath $CscPath)) { throw "Install .NET SDK 8+ or specify -CscPath pointing to Roslyn." }
+    $nuget = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $HOME ".nuget\packages" }
+    [xml]$project = Get-Content -LiteralPath "$root\plugins\shared\ModPlatform.Shared.csproj" -Raw
+    $version = ($project.Project.ItemGroup.PackageReference | Where-Object Include -eq "BouncyCastle.Cryptography").Version
+    $package = Join-Path $nuget "bouncycastle.cryptography\$version"
+    $cryptoDll = Join-Path $package "lib\netstandard2.0\BouncyCastle.Cryptography.dll"
+    $license = Join-Path $package "LICENSE.md"
+    if (!(Test-Path -LiteralPath $cryptoDll)) { throw "Restore BouncyCastle.Cryptography $version into $nuget before using Roslyn." }
+    $sharedDll = "$build\ModPlatform.Shared.dll"
+    $serverDll = "$build\ModPlatform.Server.dll"
+    $clientDll = "$build\ModPlatform.Client.dll"
+    function Invoke-Roslyn {
+      if ($CscPath -like "*.dll") { dotnet exec $CscPath @args }
+      else { & $CscPath @args }
+      if ($LASTEXITCODE -ne 0) { throw "Roslyn plugin compilation failed." }
+    }
+    $common = @('/nologo','/noconfig','/target:library','/nostdlib+',"/reference:$cryptoDll")
+    foreach ($dll in @("mscorlib","netstandard","System","System.Core","System.Runtime.Serialization","System.Xml","System.Net.Http","System.IO.Compression","System.IO.Compression.FileSystem","Newtonsoft.Json")) {
+      $common += "/reference:$GameManagedDir\$dll.dll"
+    }
+    $sharedSources = @(Get-ChildItem -LiteralPath "$root\plugins\shared" -File -Filter "*.cs" | ForEach-Object FullName)
+    Invoke-Roslyn @common "/out:$sharedDll" @sharedSources
+    $gameReferences = @("/reference:$GameManagedDir\Assembly-CSharp.dll","/reference:$GameManagedDir\LogLibrary.dll","/reference:$GameManagedDir\UnityEngine.CoreModule.dll","/reference:$sharedDll")
+    Invoke-Roslyn @common @gameReferences "/out:$serverDll" "$root\plugins\server\ServerPlugin.cs"
+    Invoke-Roslyn @common @gameReferences "/out:$clientDll" "$root\plugins\client\ClientPlugin.cs" "$root\plugins\client\XUiC_ModPlatformOptions.cs" "$root\plugins\client\XUiC_ModPlatformSync.cs"
   }
-  $sharedDll = LatestPluginDll "$root\plugins\shared\bin\$Configuration" "ModPlatform.Shared.dll"
-  $serverDll = LatestPluginDll "$root\plugins\server\bin\$Configuration" "ModPlatform.Server.dll"
-  $clientDll = LatestPluginDll "$root\plugins\client\bin\$Configuration" "ModPlatform.Client.dll"
-  if (-not $sharedDll -or -not $serverDll -or -not $clientDll) { throw "Compiled plugin DLLs were not found." }
-  Copy-Item $sharedDll.FullName,$serverDll.FullName -Destination $serverOutput -Force
-  Copy-Item $sharedDll.FullName,$clientDll.FullName -Destination $clientOutput -Force
-} else {
-  $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-  if (!(Test-Path -LiteralPath $csc)) { throw "Neither dotnet SDK nor the Windows C# compiler was found." }
-  $build = Join-Path $output ".build"
-  New-Item -ItemType Directory -Force -Path $build | Out-Null
-  $common = @('/nologo','/noconfig','/target:library','/nostdlib+',"/reference:$GameManagedDir\mscorlib.dll","/reference:$GameManagedDir\netstandard.dll","/reference:$GameManagedDir\System.dll","/reference:$GameManagedDir\System.Core.dll","/reference:$GameManagedDir\System.Runtime.Serialization.dll","/reference:$GameManagedDir\System.Xml.dll","/reference:$GameManagedDir\System.Net.Http.dll","/reference:$GameManagedDir\System.IO.Compression.dll","/reference:$GameManagedDir\System.IO.Compression.FileSystem.dll")
-  $sharedSources = @(
-    "$root\plugins\shared\Contracts.cs",
-    "$root\plugins\shared\PlatformClient.cs",
-    "$root\plugins\shared\PluginIdentity.cs",
-    "$root\plugins\shared\Handshake.cs",
-    "$root\plugins\shared\LocalState.cs",
-    "$root\plugins\shared\PluginPaths.cs",
-    "$root\plugins\shared\PackSync.cs",
-    "$root\plugins\shared\GameVersions.cs"
-  )
-  & $csc @common "/out:$build\ModPlatform.Shared.dll" @sharedSources
-  if ($LASTEXITCODE -ne 0) { throw "Shared plugin compilation failed." }
-  $gameReferences = @("/reference:$GameManagedDir\Assembly-CSharp.dll","/reference:$GameManagedDir\LogLibrary.dll","/reference:$GameManagedDir\UnityEngine.CoreModule.dll","/reference:$build\ModPlatform.Shared.dll")
-  & $csc @common @gameReferences "/out:$serverOutput\ModPlatform.Server.dll" "$root\plugins\server\ServerPlugin.cs"
-  if ($LASTEXITCODE -ne 0) { throw "Server plugin compilation failed." }
-  & $csc @common @gameReferences "/out:$clientOutput\ModPlatform.Client.dll" "$root\plugins\client\ClientPlugin.cs" "$root\plugins\client\XUiC_ModPlatformOptions.cs" "$root\plugins\client\XUiC_ModPlatformSync.cs"
-  if ($LASTEXITCODE -ne 0) { throw "Client plugin compilation failed." }
-  Copy-Item "$build\ModPlatform.Shared.dll" -Destination $serverOutput -Force
-  Copy-Item "$build\ModPlatform.Shared.dll" -Destination $clientOutput -Force
+  foreach ($file in @($sharedDll,$serverDll,$clientDll,$cryptoDll,$license)) {
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing plugin dependency or license: $file" }
+  }
+  foreach ($dest in @($serverOutput,$clientOutput)) {
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null
+    Copy-Item -LiteralPath $sharedDll,$cryptoDll -Destination $dest -Force
+    Copy-Item -LiteralPath $license -Destination (Join-Path $dest "BouncyCastle.Cryptography.LICENSE.md") -Force
+  }
+  Copy-Item -LiteralPath $serverDll -Destination $serverOutput -Force
+  Copy-Item -LiteralPath $clientDll -Destination $clientOutput -Force
+} finally {
+  Remove-Item -LiteralPath $build -Recurse -Force
 }
 
 Copy-Item "$root\plugins\server\ModInfo.xml" -Destination $serverOutput -Force

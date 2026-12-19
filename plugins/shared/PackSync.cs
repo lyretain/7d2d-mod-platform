@@ -17,10 +17,36 @@ namespace ModPlatform.Shared
     {
         public bool Changed;
         public bool RequiresRestart;
+        public bool Pending;
         public string Message;
         public int Installed;
         public int Updated;
         public int Unchanged;
+    }
+
+    // A deferred rename is retryable, not a reason to exit on every startup.
+    // A committed DLL replacement, however, stays blocked until process exit.
+    public sealed class ServerSyncReadiness
+    {
+        public bool Pending { get; private set; }
+        public bool RestartRequired { get; private set; }
+        public bool Blocked => Pending || RestartRequired;
+        bool exitRequested;
+
+        public ServerSyncReadiness(bool pending, bool installedAtBoot)
+        {
+            Pending = pending;
+            RestartRequired = installedAtBoot;
+        }
+
+        public bool Observe(PackSyncResult result, bool autoRestart)
+        {
+            Pending = result.Pending;
+            if (!Pending && result.Changed && result.RequiresRestart) RestartRequired = true;
+            if (Pending || !RestartRequired || !autoRestart || exitRequested) return false;
+            exitRequested = true;
+            return true;
+        }
     }
 
     public sealed class PackSyncProgress
@@ -60,9 +86,10 @@ namespace ModPlatform.Shared
         }
     }
 
-    public static class PackSync
+    public static partial class PackSync
     {
-        static readonly Regex SafeRoot = new Regex(@"^[^\\/:*?""<>|.][^\\/:*?""<>|]{0,127}$", RegexOptions.CultureInvariant);
+        static readonly Regex SafeRoot = new Regex(@"\A[^\\/:*?""<>|.\x00-\x1f][^\\/:*?""<>|\x00-\x1f]{0,127}\z", RegexOptions.CultureInvariant);
+        static readonly Regex Hash = new Regex(@"\A[a-fA-F0-9]{64}\z", RegexOptions.CultureInvariant);
         static readonly HttpClient http = new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
         static readonly DataContractJsonSerializerSettings jsonSettings = new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true };
 
@@ -77,40 +104,9 @@ namespace ModPlatform.Shared
         public static string ControlDirectory(string modsDir)
         {
             if (string.IsNullOrEmpty(modsDir)) return null;
-            if (Directory.Exists(Path.Combine(modsDir, "ModPlatformServer")))
-                return Path.Combine(modsDir, "ModPlatformServer", ".modplatform");
-            return Path.Combine(modsDir, ".modplatform");
-        }
-
-        public static void ApplyPending(string modsDir)
-        {
-            if (string.IsNullOrEmpty(modsDir)) return;
-            foreach (var controlDir in ControlDirectories(modsDir))
-            {
-                var pending = Path.Combine(controlDir, "pending");
-                if (!Directory.Exists(pending)) continue;
-                foreach (var staged in Directory.GetDirectories(pending))
-                {
-                    var root = Path.GetFileName(staged);
-                    if (IsProtected(root)) continue;
-                    var target = Path.Combine(modsDir, root);
-                    var backup = Path.Combine(controlDir, "backups", "boot-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss"), root);
-                    try
-                    {
-                        if (Directory.Exists(target))
-                        {
-                            Directory.CreateDirectory(Path.GetDirectoryName(backup));
-                            if (Directory.Exists(backup)) Directory.Delete(backup, true);
-                            Directory.Move(target, backup);
-                        }
-                        Directory.Move(staged, target);
-                    }
-                    catch
-                    {
-                        // Loaded DLLs can lock the live folder; the next dedicated-server start retries.
-                    }
-                }
-            }
+            var stable = Path.Combine(modsDir, ".modplatform");
+            var nested = Path.Combine(modsDir, "ModPlatformServer", ".modplatform");
+            return !Directory.Exists(stable) && Directory.Exists(nested) ? nested : stable;
         }
 
         public static async Task<PackSyncResult> SyncAsync(string modsDir, string baseUrl, PackManifest manifest, CancellationToken token)
@@ -126,30 +122,44 @@ namespace ModPlatform.Shared
         public static async Task<PackSyncResult> SyncAsync(string modsDir, string baseUrl, PackManifest manifest, CancellationToken token, Action<PackSyncProgress> onProgress, string installSide)
         {
             if (string.IsNullOrEmpty(modsDir)) throw new InvalidOperationException("Mods directory is not configured.");
-            if (manifest == null || manifest.Mods == null) throw new InvalidOperationException("Assignment is missing a signed manifest.");
-            Directory.CreateDirectory(modsDir);
-            ApplyPending(modsDir);
-            var controlDir = ControlDirectory(modsDir);
-            MigrateLegacyControl(modsDir, controlDir);
+            if (manifest?.Proof == null) throw new InvalidOperationException("A verified pack manifest is required.");
+            token.ThrowIfCancellationRequested();
+            manifest = manifest.Proof.Snapshot();
+            var controlDir = PrepareControl(modsDir);
+            using (AcquireLock(controlDir))
+            {
+                Recover(modsDir, controlDir);
+                manifest.Proof.CheckPin(controlDir);
+                // Retire stale plans before committing (a locked sidecar must
+                // never hide a successfully installed DLL from restart logic).
+                File.Delete(Path.Combine(controlDir, PendingFile));
+                return await InstallAsync(modsDir, controlDir, baseUrl ?? "", manifest, token, onProgress, installSide).ConfigureAwait(false);
+            }
+        }
+
+        static async Task<PackSyncResult> InstallAsync(string modsDir, string controlDir, string baseUrl, PackManifest manifest, CancellationToken token, Action<PackSyncProgress> onProgress, string installSide)
+        {
             var cacheDir = Path.Combine(controlDir, "cache");
-            var pendingDir = Path.Combine(controlDir, "pending");
+            RejectLink(cacheDir);
             Directory.CreateDirectory(cacheDir);
             var stateFile = Path.Combine(controlDir, "state.json");
-            var state = ReadState(stateFile) ?? ReadState(Path.Combine(modsDir, ".modplatform", "state.json")) ?? new PackSyncState { SchemaVersion = 1, ManagedRoots = new Dictionary<string, ManagedRoot>() };
-            if (state.ManagedRoots == null) state.ManagedRoots = new Dictionary<string, ManagedRoot>();
+            var oldHash = StateHash(stateFile);
+            var state = ReadState(stateFile);
             var mods = manifest.Mods.Where(mod => ModApplies(mod, installSide)).ToList();
 
             var result = new PackSyncResult();
             var desired = new Dictionary<string, ManagedRoot>(StringComparer.OrdinalIgnoreCase);
             foreach (var mod in mods)
             {
-                if (mod == null || string.IsNullOrEmpty(mod.Sha256) || !Regex.IsMatch(mod.Sha256, "^[a-fA-F0-9]{64}$"))
+                if (mod == null || string.IsNullOrWhiteSpace(mod.Id) || !Hash.IsMatch(mod.Sha256 ?? "") || mod.Size < 0 || mod.InstallRoots == null || mod.InstallRoots.Count == 0)
                     throw new InvalidOperationException("Manifest contains an invalid artifact: " + (mod == null ? "?" : mod.Id));
-                var roots = (mod.InstallRoots == null || mod.InstallRoots.Count == 0) ? new List<string> { mod.Id } : mod.InstallRoots;
-                foreach (var root in roots)
+                if (mod.Overlays != null)
+                    foreach (var item in mod.Overlays)
+                        if (item == null || !ValidName(item.Path) || item.Size < 0 || !Hash.IsMatch(item.Sha256 ?? ""))
+                            throw new InvalidDataException("Invalid content overlay: " + mod.Id);
+                foreach (var root in mod.InstallRoots)
                 {
-                    if (!SafeRoot.IsMatch(root)) throw new InvalidOperationException("Refusing to install into protected or unsafe root: " + root);
-                    if (IsProtected(root) && !AllowsOfficialPlugin(mod, root)) throw new InvalidOperationException("Refusing to install into protected or unsafe root: " + root);
+                    CheckTarget(modsDir, root, mod.Id, state);
                     if (desired.ContainsKey(root)) throw new InvalidOperationException("Multiple artifacts own the same install root: " + root);
                     desired[root] = new ManagedRoot
                     {
@@ -157,7 +167,7 @@ namespace ModPlatform.Shared
                         Version = mod.Version,
                         Sha256 = mod.Sha256.ToLowerInvariant(),
                         InstallSide = NormalizeSide(mod.InstallSide),
-                        Overlays = (mod.Overlays ?? new List<ManifestOverlay>()).Where(item => item != null && !string.IsNullOrEmpty(item.Sha256)).Select(item => new ManifestOverlay
+                        Overlays = (mod.Overlays ?? new List<ManifestOverlay>()).Select(item => new ManifestOverlay
                         {
                             Id = item.Id,
                             Path = item.Path,
@@ -169,89 +179,86 @@ namespace ModPlatform.Shared
 
             var reporter = BuildReporter(mods, modsDir, cacheDir, state, onProgress);
             reporter.Start();
-
-            foreach (var mod in mods)
+            var plan = new InstallPlan();
+            var stage = plan.Stage(controlDir);
+            Directory.CreateDirectory(stage);
+            try
             {
-                var roots = (mod.InstallRoots == null || mod.InstallRoots.Count == 0) ? new List<string> { mod.Id } : mod.InstallRoots;
-                var unchanged = roots.All(root =>
-                    state.ManagedRoots.TryGetValue(root, out var current)
-                    && RootMatches(current, mod)
-                    && Directory.Exists(Path.Combine(modsDir, root)));
-                if (unchanged)
+                foreach (var mod in mods)
                 {
-                    result.Unchanged += 1;
-                    continue;
-                }
-                var baseInstalled = roots.All(root =>
-                    Directory.Exists(Path.Combine(modsDir, root))
-                    && state.ManagedRoots.TryGetValue(root, out var current)
-                    && string.Equals(current.Sha256, mod.Sha256, StringComparison.OrdinalIgnoreCase));
-                if (baseInstalled)
-                {
-                    await ApplyOverlaysAsync(mod, roots, cacheDir, modsDir, baseUrl, token, reporter).ConfigureAwait(false);
-                    ClearRemovedOverlaySlots(modsDir, roots, state, mod);
-                    foreach (var root in roots) state.ManagedRoots[root] = desired[root];
-                    result.Updated += 1;
-                    result.Changed = true;
-                    continue;
-                }
-                var cacheFile = Path.Combine(cacheDir, mod.Sha256.ToLowerInvariant() + ".zip");
-                if (NeedsFetch(cacheFile, mod.Sha256, mod.Size))
-                {
-                    var url = string.IsNullOrEmpty(mod.Url)
-                        ? (baseUrl ?? "").TrimEnd('/') + "/api/v1/public/artifacts/" + mod.Sha256.ToLowerInvariant()
-                        : mod.Url;
-                    await DownloadAsync(url, cacheFile, mod.Sha256, mod.Size, token, reporter, DisplayName(mod.Id, null)).ConfigureAwait(false);
-                }
-                var stageDir = Path.Combine(controlDir, "stage-" + Guid.NewGuid().ToString("N"));
-                try
-                {
-                    ExtractZip(cacheFile, stageDir);
-                    await ApplyOverlaysAsync(mod, roots, cacheDir, stageDir, baseUrl, token, reporter).ConfigureAwait(false);
-                    foreach (var root in roots)
+                    token.ThrowIfCancellationRequested();
+                    var slots = ChangedSlots(mod, modsDir, state);
+                    if (slots != null && slots.Count == 0)
                     {
-                        var staged = Path.Combine(stageDir, root);
-                        if (!Directory.Exists(staged)) throw new InvalidOperationException("Staged install root is missing: " + root + " (" + mod.Id + ")");
-                        var target = Path.Combine(modsDir, root);
-                        var hadTarget = Directory.Exists(target);
-                        if (InstallRoot(staged, target, Path.Combine(pendingDir, root)))
+                        result.Unchanged++;
+                        continue;
+                    }
+                    var unpack = Path.Combine(stage, ".unpack-" + Guid.NewGuid().ToString("N"));
+                    if (NeedsBase(mod, slots))
+                    {
+                        var cacheFile = await GetArtifact(mod, null, cacheDir, baseUrl, token, reporter).ConfigureAwait(false);
+                        ExtractZip(cacheFile, unpack);
+                        foreach (var root in mod.InstallRoots)
+                            if (!Directory.Exists(Path.Combine(unpack, root))) throw new InvalidDataException("Missing ZIP root: " + root);
+                    }
+                    await ApplyOverlaysAsync(mod, slots, cacheDir, unpack, baseUrl, token, reporter).ConfigureAwait(false);
+                    foreach (var root in mod.InstallRoots)
+                    {
+                        if (slots == null && AllowsOfficialPlugin(mod.Id, root) && !HasPluginFiles(Path.Combine(unpack, root), root))
+                            throw new InvalidDataException("Incomplete plugin update: " + root);
+                        Directory.Move(Path.Combine(unpack, root), Path.Combine(stage, root));
+                        if (slots != null)
                         {
-                            if (hadTarget) result.Updated += 1;
-                            else result.Installed += 1;
-                            result.Changed = true;
-                            if (mod.RequiresRestart || mod.ContainsDll) result.RequiresRestart = true;
+                            // Never replace the live DLL or unrelated local files
+                            // when only an overlay changed.
+                            foreach (var slot in slots)
+                            {
+                                var swap = new Swap { Root = root, Slot = slot, ModId = mod.Id };
+                                swap.HadTarget = Directory.Exists(swap.In(modsDir));
+                                swap.Install = Directory.Exists(swap.In(stage));
+                                if (swap.HadTarget || swap.Install) plan.Items.Add(swap);
+                            }
+                            result.Updated++;
+                            continue;
                         }
-                        else
-                        {
-                            result.Changed = true;
-                            result.RequiresRestart = true;
-                        }
-                        state.ManagedRoots[root] = desired[root];
+                        var existing = Directory.Exists(Path.Combine(modsDir, root));
+                        plan.Items.Add(new Swap { Root = root, ModId = mod.Id, HadTarget = existing, Install = true });
+                        if (existing) result.Updated++;
+                        else result.Installed++;
+                        if (mod.RequiresRestart || mod.ContainsDll) result.RequiresRestart = true;
                     }
                 }
-                finally
+
+                foreach (var previous in state.ManagedRoots)
                 {
-                    try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
+                    var root = previous.Key;
+                    if (desired.ContainsKey(root) || IsProtected(root)) continue;
+                    CheckTarget(modsDir, root, previous.Value.ModId, state);
+                    if (Directory.Exists(Path.Combine(modsDir, root)))
+                        plan.Items.Add(new Swap { Root = root, HadTarget = true, ModId = previous.Value.ModId });
                 }
-            }
 
-            foreach (var root in state.ManagedRoots.Keys.ToList())
+                token.ThrowIfCancellationRequested();
+                VerifiedManifest.CheckLifetime(manifest);
+                if (StateHash(stateFile) != oldHash) throw new IOException("Pack state changed during sync.");
+                var next = new PackSyncState
+                {
+                    SchemaVersion = 1, PackId = manifest.PackId, PackVersion = manifest.PackVersion,
+                    GameVersion = manifest.GameVersion, KeyId = manifest.Signing.KeyId, ManagedRoots = desired,
+                    RequiresRestart = result.RequiresRestart, UpdatedAt = DateTime.UtcNow.ToString("o"), TransactionId = plan.Id
+                };
+                if (!Commit(modsDir, controlDir, plan, state, next))
+                {
+                    SavePending(controlDir, manifest, installSide, oldHash);
+                    return new PackSyncResult { Pending = true, RequiresRestart = true, Message = "Pack files are locked. Previous installation retained; restart to retry." };
+                }
+                result.Changed = plan.Items.Count != 0;
+            }
+            finally
             {
-                if (desired.ContainsKey(root) || IsProtected(root)) continue;
-                var target = Path.Combine(modsDir, root);
-                try { if (Directory.Exists(target)) Directory.Delete(target, true); } catch { result.RequiresRestart = true; }
-                state.ManagedRoots.Remove(root);
-                result.Changed = true;
+                if (!File.Exists(Path.Combine(controlDir, JournalFile)))
+                    try { Directory.Delete(stage, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
-
-            state.SchemaVersion = 1;
-            state.PackId = manifest.PackId;
-            state.PackVersion = manifest.PackVersion;
-            state.GameVersion = manifest.GameVersion;
-            state.KeyId = manifest.Signing == null ? null : manifest.Signing.KeyId;
-            state.RequiresRestart = result.RequiresRestart || mods.Any(item => item != null && item.RequiresRestart);
-            state.UpdatedAt = DateTime.UtcNow.ToString("o");
-            WriteState(stateFile, state);
             if (result.RequiresRestart) result.Message = "Pack files updated; restart to load them.";
             else if (result.Changed) result.Message = "Pack files updated.";
             else result.Message = "Pack already installed.";
@@ -272,60 +279,64 @@ namespace ModPlatform.Shared
             return side == "both" || side == NormalizeSide(installSide);
         }
 
-        static bool RootMatches(ManagedRoot current, ManifestMod mod)
+        // null means a full install; an empty set means already current.
+        static HashSet<string> ChangedSlots(ManifestMod mod, string modsDir, PackSyncState state)
         {
-            if (current == null || !string.Equals(current.Sha256, mod.Sha256, StringComparison.OrdinalIgnoreCase)) return false;
-            return OverlayKey(current.Overlays) == OverlayKey(mod.Overlays);
-        }
-
-        static string OverlayKey(IEnumerable<ManifestOverlay> overlays)
-        {
-            if (overlays == null) return "";
-            return string.Join("|", overlays
-                .Where(item => item != null && !string.IsNullOrEmpty(item.Sha256))
-                .Select(item => (item.Id ?? "") + ":" + item.Sha256.ToLowerInvariant())
-                .OrderBy(item => item, StringComparer.Ordinal));
-        }
-
-        static void ClearRemovedOverlaySlots(string modsDir, List<string> roots, PackSyncState state, ManifestMod mod)
-        {
-            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (mod.Overlays != null)
+            var slots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var after = mod.Overlays ?? new List<ManifestOverlay>();
+            foreach (var root in mod.InstallRoots)
             {
-                foreach (var overlay in mod.Overlays)
+                if (!state.ManagedRoots.TryGetValue(root, out var current)
+                    || !string.Equals(current.Sha256, mod.Sha256, StringComparison.OrdinalIgnoreCase)
+                    || !Directory.Exists(Path.Combine(modsDir, root))
+                    || (string.IsNullOrEmpty(state.TransactionId) && Directory.Exists(Path.Combine(ControlDirectory(modsDir), "pending", root)))) return null;
+                var before = current.Overlays ?? new List<ManifestOverlay>();
+                foreach (var path in before.Concat(after).Select(o => o.Path).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    if (overlay == null || string.IsNullOrEmpty(overlay.Path)) continue;
-                    keep.Add(overlay.Path);
+                    var oldSlot = before.Where(o => string.Equals(o.Path, path, StringComparison.OrdinalIgnoreCase)).ToList();
+                    var newSlot = after.Where(o => string.Equals(o.Path, path, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (!SameOverlays(oldSlot, newSlot)) slots.Add(path);
                 }
             }
-            foreach (var root in roots)
-            {
-                if (!state.ManagedRoots.TryGetValue(root, out var previous) || previous == null || previous.Overlays == null) continue;
-                foreach (var overlay in previous.Overlays)
-                {
-                    if (overlay == null || string.IsNullOrEmpty(overlay.Path) || keep.Contains(overlay.Path)) continue;
-                    var dest = Path.Combine(modsDir, root, overlay.Path);
-                    try { if (Directory.Exists(dest)) Directory.Delete(dest, true); } catch { }
-                }
-            }
+            return slots;
         }
 
-        static async Task ApplyOverlaysAsync(ManifestMod mod, List<string> roots, string cacheDir, string stageDir, string baseUrl, CancellationToken token, DownloadReporter reporter)
+        static bool NeedsBase(ManifestMod mod, HashSet<string> slots) =>
+            slots == null || slots.Any(path => mod.Overlays == null || !mod.Overlays.Any(o => string.Equals(o.Path, path, StringComparison.OrdinalIgnoreCase)));
+
+        static bool SameOverlays(List<ManifestOverlay> previous, List<ManifestOverlay> next)
+        {
+            if ((previous?.Count ?? 0) != (next?.Count ?? 0)) return false;
+            for (int i = 0; i < (next?.Count ?? 0); i++)
+                if (previous[i] == null || previous[i].Id != next[i].Id || previous[i].Path != next[i].Path
+                    || !string.Equals(previous[i].Sha256, next[i].Sha256, StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        static async Task<string> GetArtifact(ManifestMod mod, ManifestOverlay overlay, string cacheDir, string baseUrl, CancellationToken token, DownloadReporter reporter)
+        {
+            var sha = (overlay == null ? mod.Sha256 : overlay.Sha256).ToLowerInvariant();
+            var size = overlay == null ? mod.Size : overlay.Size;
+            var file = Path.Combine(cacheDir, sha + ".zip");
+            if (NeedsFetch(file, sha, size))
+            {
+                if (baseUrl == null) throw new InvalidDataException("Pending artifact missing or corrupt.");
+                var url = overlay == null ? mod.Url : overlay.Url;
+                if (string.IsNullOrEmpty(url)) url = baseUrl.TrimEnd('/') + "/api/v1/public/artifacts/" + sha;
+                await DownloadAsync(url, file, sha, size, token, reporter, DisplayName(mod.Id, overlay)).ConfigureAwait(false);
+            }
+            return file;
+        }
+
+        static async Task ApplyOverlaysAsync(ManifestMod mod, HashSet<string> slots, string cacheDir, string stageDir, string baseUrl, CancellationToken token, DownloadReporter reporter)
         {
             if (mod.Overlays == null) return;
+            var roots = mod.InstallRoots;
             var cleared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var overlay in mod.Overlays)
             {
-                if (overlay == null || string.IsNullOrEmpty(overlay.Sha256) || string.IsNullOrEmpty(overlay.Path)) continue;
-                if (!SafeRoot.IsMatch(overlay.Path)) throw new InvalidOperationException("Unsafe content overlay path: " + overlay.Path);
-                var overlayFile = Path.Combine(cacheDir, overlay.Sha256.ToLowerInvariant() + ".zip");
-                if (NeedsFetch(overlayFile, overlay.Sha256, overlay.Size))
-                {
-                    var url = string.IsNullOrEmpty(overlay.Url)
-                        ? (baseUrl ?? "").TrimEnd('/') + "/api/v1/public/artifacts/" + overlay.Sha256.ToLowerInvariant()
-                        : overlay.Url;
-                    await DownloadAsync(url, overlayFile, overlay.Sha256, overlay.Size, token, reporter, DisplayName(mod.Id, overlay)).ConfigureAwait(false);
-                }
+                if (slots != null && !slots.Contains(overlay.Path)) continue;
+                var overlayFile = await GetArtifact(mod, overlay, cacheDir, baseUrl, token, reporter).ConfigureAwait(false);
                 foreach (var root in roots)
                 {
                     var dest = Path.Combine(stageDir, root, overlay.Path);
@@ -354,8 +365,8 @@ namespace ModPlatform.Shared
             {
                 foreach (var entry in zip.Entries)
                 {
-                    var mapped = RemapOverlayEntry(entry.FullName, slotPath, installRoots);
-                    if (string.IsNullOrEmpty(mapped) || mapped.Contains("..")) continue;
+                    var mapped = RemapOverlayEntry(SafeEntry(entry), slotPath, installRoots);
+                    if (string.IsNullOrEmpty(mapped)) continue;
                     var target = Path.GetFullPath(Path.Combine(destDir, mapped.Replace('/', Path.DirectorySeparatorChar)));
                     if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Zip entry escaped destination: " + entry.FullName);
                     if (string.IsNullOrEmpty(entry.Name))
@@ -369,63 +380,67 @@ namespace ModPlatform.Shared
             }
         }
 
-        static bool InstallRoot(string staged, string target, string pending)
+        static string SafeEntry(ZipArchiveEntry entry)
         {
-            try
-            {
-                if (Directory.Exists(target)) Directory.Delete(target, true);
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                Directory.Move(staged, target);
-                return true;
-            }
-            catch
-            {
-                if (Directory.Exists(pending)) Directory.Delete(pending, true);
-                Directory.CreateDirectory(Path.GetDirectoryName(pending));
-                Directory.Move(staged, pending);
-                return false;
-            }
+            var name = entry.FullName.Replace('\\', '/');
+            if (name.TrimEnd('/').Split('/').Any(part => part.Length == 0 || part == "." || part == ".."
+                || part.EndsWith(".") || part.EndsWith(" ") || part.Contains(":") || part.Contains("\0")
+                || part.Equals(".modplatform", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Unsafe ZIP entry: " + entry.FullName);
+            return name;
         }
 
         static async Task DownloadAsync(string url, string target, string expectedSha, long expectedSize, CancellationToken token, DownloadReporter reporter, string name)
         {
             reporter?.BeginFile(name, expectedSize);
-            var partial = target + ".partial";
+            var partial = target + "." + Guid.NewGuid().ToString("N") + ".partial";
             Directory.CreateDirectory(Path.GetDirectoryName(target));
+            try
+            {
+                await ReceiveAsync(url, partial, expectedSize, token, reporter, name).ConfigureAwait(false);
+                var actual = Sha256File(partial);
+                var size = new FileInfo(partial).Length;
+                if (!string.Equals(actual, expectedSha, StringComparison.OrdinalIgnoreCase) || (expectedSize > 0 && size != expectedSize))
+                    throw new InvalidOperationException("Downloaded artifact failed integrity validation: expected sha=" + expectedSha + " size=" + expectedSize + " actual sha=" + actual + " size=" + size);
+                if (File.Exists(target)) File.Replace(partial, target, null);
+                else File.Move(partial, target);
+                reporter?.Finished(name, size);
+            }
+            finally
+            {
+                if (File.Exists(partial)) File.Delete(partial);
+            }
+        }
+
+        static async Task ReceiveAsync(string url, string partial, long expectedSize, CancellationToken token, DownloadReporter reporter, string name)
+        {
             using (var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
             {
                 if (!response.IsSuccessStatusCode) throw new InvalidOperationException("Download failed (" + (int)response.StatusCode + "): " + url);
                 var total = expectedSize > 0 ? expectedSize : (response.Content.Headers.ContentLength ?? 0);
                 using (var input = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                using (var output = File.Create(partial))
+                using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write))
                 {
                     var buffer = new byte[81920];
                     long received = 0;
                     int read;
                     while ((read = await input.ReadAsync(buffer, 0, buffer.Length, token).ConfigureAwait(false)) > 0)
                     {
+                        if (expectedSize > 0 && received + read > expectedSize)
+                            throw new InvalidDataException("Download exceeds signed artifact size.");
                         await output.WriteAsync(buffer, 0, read, token).ConfigureAwait(false);
                         received += read;
                         reporter?.Bytes(name, received, total);
                     }
                 }
             }
-            var actual = Sha256File(partial);
-            var size = new FileInfo(partial).Length;
-            if (!string.Equals(actual, expectedSha, StringComparison.OrdinalIgnoreCase) || (expectedSize > 0 && size != expectedSize))
-            {
-                File.Delete(partial);
-                throw new InvalidOperationException("Downloaded artifact failed integrity validation: expected sha=" + expectedSha + " size=" + expectedSize + " actual sha=" + actual + " size=" + size);
-            }
-            if (File.Exists(target)) File.Delete(target);
-            File.Move(partial, target);
-            reporter?.Finished(name, size);
         }
 
         static bool NeedsFetch(string cacheFile, string sha, long size)
         {
             if (string.IsNullOrEmpty(sha)) return false;
             sha = sha.ToLowerInvariant();
+            RejectLink(cacheFile);
             if (!File.Exists(cacheFile)) return true;
             if (size > 0 && new FileInfo(cacheFile).Length != size) return true;
             return Sha256File(cacheFile) != sha;
@@ -449,17 +464,12 @@ namespace ModPlatform.Shared
                 reporter.PackFiles += 1;
                 if (mod.Overlays != null)
                     reporter.PackFiles += mod.Overlays.Count(item => item != null && !string.IsNullOrEmpty(item.Sha256));
-                var roots = (mod.InstallRoots == null || mod.InstallRoots.Count == 0) ? new List<string> { mod.Id } : mod.InstallRoots;
-                var unchanged = roots.All(root =>
-                    state.ManagedRoots.TryGetValue(root, out var current)
-                    && RootMatches(current, mod)
-                    && Directory.Exists(Path.Combine(modsDir, root)));
-                if (unchanged) continue;
-                QueueFetch(reporter, queued, cacheDir, mod.Sha256, mod.Size);
+                var slots = ChangedSlots(mod, modsDir, state);
+                if (NeedsBase(mod, slots)) QueueFetch(reporter, queued, cacheDir, mod.Sha256, mod.Size);
                 if (mod.Overlays == null) continue;
                 foreach (var overlay in mod.Overlays)
                 {
-                    if (overlay == null || string.IsNullOrEmpty(overlay.Sha256)) continue;
+                    if (slots != null && !slots.Contains(overlay.Path)) continue;
                     QueueFetch(reporter, queued, cacheDir, overlay.Sha256, overlay.Size);
                 }
             }
@@ -571,8 +581,7 @@ namespace ModPlatform.Shared
             {
                 foreach (var entry in zip.Entries)
                 {
-                    var relative = (entry.FullName ?? "").Replace('\\', '/');
-                    if (string.IsNullOrEmpty(relative) || relative.Contains("..")) throw new InvalidOperationException("Unsafe zip entry: " + entry.FullName);
+                    var relative = SafeEntry(entry);
                     var target = Path.GetFullPath(Path.Combine(destDir, relative.Replace('/', Path.DirectorySeparatorChar)));
                     if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("Zip entry escaped destination: " + entry.FullName);
                     if (string.IsNullOrEmpty(entry.Name))
@@ -593,12 +602,10 @@ namespace ModPlatform.Shared
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
         }
 
-        static bool AllowsOfficialPlugin(ManifestMod mod, string root)
+        static bool AllowsOfficialPlugin(string id, string root)
         {
-            if (mod == null || string.IsNullOrEmpty(mod.Id) || string.IsNullOrEmpty(root)) return false;
-            if (root.Equals("ModPlatformClient", StringComparison.OrdinalIgnoreCase) && mod.Id.Equals("mod-platform-client", StringComparison.OrdinalIgnoreCase)) return true;
-            if (root.Equals("ModPlatformServer", StringComparison.OrdinalIgnoreCase) && mod.Id.Equals("mod-platform-server", StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
+            return (root == "ModPlatformClient" && id == "mod-platform-client")
+                || (root == "ModPlatformServer" && id == "mod-platform-server");
         }
 
         static bool IsProtected(string root)
@@ -614,56 +621,22 @@ namespace ModPlatform.Shared
             return false;
         }
 
-        static IEnumerable<string> ControlDirectories(string modsDir)
-        {
-            var current = ControlDirectory(modsDir);
-            var legacy = Path.Combine(modsDir, ".modplatform");
-            if (!string.IsNullOrEmpty(current)) yield return current;
-            if (!string.Equals(Path.GetFullPath(current ?? ""), Path.GetFullPath(legacy), StringComparison.OrdinalIgnoreCase))
-                yield return legacy;
-        }
-
-        static void MigrateLegacyControl(string modsDir, string controlDir)
-        {
-            var legacy = Path.Combine(modsDir, ".modplatform");
-            if (!Directory.Exists(legacy) || string.IsNullOrEmpty(controlDir)) return;
-            if (string.Equals(Path.GetFullPath(legacy), Path.GetFullPath(controlDir), StringComparison.OrdinalIgnoreCase)) return;
-            try
-            {
-                if (!Directory.Exists(controlDir))
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(controlDir));
-                    Directory.Move(legacy, controlDir);
-                }
-            }
-            catch
-            {
-                // Leave the legacy folder in place; ApplyPending still reads it.
-            }
-        }
-
         static PackSyncState ReadState(string file)
         {
-            if (!File.Exists(file)) return null;
-            try
-            {
-                using (var stream = File.OpenRead(file))
-                    return (PackSyncState)new DataContractJsonSerializer(typeof(PackSyncState), jsonSettings).ReadObject(stream);
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        static void WriteState(string file, PackSyncState state)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(file));
-            var temporary = file + ".tmp";
-            using (var stream = File.Create(temporary))
-                new DataContractJsonSerializer(typeof(PackSyncState), jsonSettings).WriteObject(stream, state);
-            if (File.Exists(file)) File.Delete(file);
-            File.Move(temporary, file);
+            if (!File.Exists(file))
+                return new PackSyncState { SchemaVersion = 1, ManagedRoots = new Dictionary<string, ManagedRoot>() };
+            PackSyncState state;
+            using (var stream = File.OpenRead(file))
+                state = (PackSyncState)new DataContractJsonSerializer(typeof(PackSyncState), jsonSettings).ReadObject(stream);
+            if (state == null || state.SchemaVersion != 1 || state.ManagedRoots == null)
+                throw new InvalidDataException("Invalid local pack state.");
+            foreach (var pair in state.ManagedRoots)
+                if (!ValidName(pair.Key) || string.IsNullOrWhiteSpace(pair.Value?.ModId) || !Hash.IsMatch(pair.Value.Sha256 ?? "")
+                    || pair.Value.Overlays?.Any(o => o == null || !ValidName(o.Path) || !Hash.IsMatch(o.Sha256 ?? "")) == true)
+                    throw new InvalidDataException("Invalid managed root in local pack state: " + pair.Key);
+            if (Path.DirectorySeparatorChar == '\\')
+                state.ManagedRoots = new Dictionary<string, ManagedRoot>(state.ManagedRoots, StringComparer.OrdinalIgnoreCase);
+            return state;
         }
     }
 
@@ -677,6 +650,7 @@ namespace ModPlatform.Shared
         [DataMember(Name = "keyId")] public string KeyId { get; set; }
         [DataMember(Name = "requiresRestart")] public bool RequiresRestart { get; set; }
         [DataMember(Name = "updatedAt")] public string UpdatedAt { get; set; }
+        [DataMember(Name = "pluginTransactionId")] public string TransactionId { get; set; }
         [DataMember(Name = "managedRoots")] public Dictionary<string, ManagedRoot> ManagedRoots { get; set; }
     }
 }

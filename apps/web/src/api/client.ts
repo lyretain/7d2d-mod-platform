@@ -1,4 +1,3 @@
-import { sha256File } from '../lib/sha256';
 
 export class ApiError extends Error {
   status: number;
@@ -61,17 +60,23 @@ async function withRetry<T>(run: () => Promise<T>) {
   throw last;
 }
 
-export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
+export async function request(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers);
-  if (token()) headers.set('authorization', `Bearer ${token()}`);
+  if (!headers.has('authorization') && token()) headers.set('authorization', `Bearer ${token()}`);
   if (options.body && !(options.body instanceof ArrayBuffer) && !(options.body instanceof Blob) && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
   const response = await fetch(path, { ...options, headers });
-  let body: any = {};
-  try { body = await response.json(); } catch { /* empty */ }
-  if (!response.ok) throw new ApiError(body.error?.message || `HTTP ${response.status}`, response.status);
-  return body as T;
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new ApiError(body?.error?.message || `HTTP ${response.status}`, response.status);
+  }
+  return response;
+}
+
+export async function api<T = any>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await request(path, options);
+  return response.status === 204 ? {} as T : response.json();
 }
 
 function putBlob(url: string, blob: Blob, extraHeaders: Record<string, string>, onProgress?: (loaded: number) => void) {
@@ -185,6 +190,7 @@ export async function uploadZip(sha: string, file: File, onProgress?: (progress:
 }
 
 export async function hashAndUploadZip(file: File, onProgress?: (progress: UploadProgress) => void) {
+  const { sha256File } = await import('../lib/sha256');
   const hash = await sha256File(file, (loaded, total) => onProgress?.({ phase: 'hash', loaded, total }));
   onProgress?.({ phase: 'upload', loaded: 0, total: file.size });
   const result = await uploadZip(hash, file, onProgress);

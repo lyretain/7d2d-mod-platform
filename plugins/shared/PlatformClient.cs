@@ -7,6 +7,7 @@ using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Newtonsoft.Json.Linq;
 
 namespace ModPlatform.Shared
 {
@@ -29,8 +30,16 @@ namespace ModPlatform.Shared
                 using (var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false))
                 {
                     response.EnsureSuccessStatusCode();
-                    using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                        return Deserialize<ServerAssignment>(stream);
+                    var json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    var assignment = VerifiedManifest.Decode<ServerAssignment>(json);
+                    if (assignment == null || assignment.ServerId != serverId)
+                        throw new InvalidDataException("Assignment server ID mismatch.");
+                    if (assignment.Manifest != null)
+                    {
+                        var document = VerifiedManifest.Parse(json)["manifest"] as JObject;
+                        assignment.Manifest = await VerifyAsync(document, assignment.PackId, cancellationToken).ConfigureAwait(false);
+                    }
+                    return assignment;
                 }
             }
         }
@@ -60,8 +69,22 @@ namespace ModPlatform.Shared
             using (var response = await http.GetAsync(baseUrl + "/api/v1/public/packs/" + Uri.EscapeDataString(packId) + "/latest", cancellationToken).ConfigureAwait(false))
             {
                 await EnsureOk(response).ConfigureAwait(false);
-                using (var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
-                    return Deserialize<PackManifest>(stream);
+                var document = VerifiedManifest.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+                return await VerifyAsync(document, packId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        async Task<PackManifest> VerifyAsync(JObject document, string packId, CancellationToken cancellationToken)
+        {
+            using (var response = await http.GetAsync(baseUrl + "/api/v1/public-key", cancellationToken).ConfigureAwait(false))
+            {
+                await EnsureOk(response).ConfigureAwait(false);
+                var keys = VerifiedManifest.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+                var origin = new Uri(baseUrl);
+                var endpoint = response.RequestMessage.RequestUri;
+                var secureFirstUse = (origin.Scheme == Uri.UriSchemeHttps && endpoint.Scheme == Uri.UriSchemeHttps)
+                    || (origin.IsLoopback && endpoint.IsLoopback);
+                return VerifiedManifest.Verify(document, packId, keys, secureFirstUse);
             }
         }
 
@@ -167,7 +190,16 @@ namespace ModPlatform.Shared
             using (var stream = new MemoryStream())
             {
                 serializer.WriteObject(stream, value);
-                return Encoding.UTF8.GetString(stream.ToArray());
+                var json = Encoding.UTF8.GetString(stream.ToArray());
+                // Cached assignments must retain signed extension fields not
+                // represented in the game DTO (e.g. required and overlay name).
+                if (value is ServerAssignment assignment && assignment.Manifest?.Proof != null)
+                {
+                    var document = VerifiedManifest.Parse(json);
+                    document["manifest"] = VerifiedManifest.Parse(assignment.Manifest.Proof.Json);
+                    return document.ToString(Newtonsoft.Json.Formatting.None);
+                }
+                return json;
             }
         }
 

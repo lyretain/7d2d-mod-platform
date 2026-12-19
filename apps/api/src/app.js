@@ -10,7 +10,7 @@ import { createAuthService } from './auth.js';
 import { activeRelease, handshakePolicy, normalizeInstallSide, platformPluginDownloads, platformPluginMod, recordAudit, releaseDiff } from './protocol.js';
 import { bearer, decodeHeaderFileName, id, isSafeId, json, now, problem, readJson, requireFields } from './util.js';
 import { analyzeZipFile, scanFile } from './analyze.js';
-import { ingestDiagnostic, shouldBlockInstalls } from './compatibility.js';
+import { diagnosticOutcome, ingestDiagnostic, shouldBlockInstalls } from './compatibility.js';
 import { handleP1 } from './p1-routes.js';
 import { consumeRateLimit, inspectRequest, routeLimit, securityHeaders } from './security.js';
 import { notify } from './alerts.js';
@@ -24,7 +24,7 @@ import { claimHandshake, normalizePlayerIds, sanitizeHello, storeHandshake } fro
 import { applyAddresses, parseAddresses, publicAddressView, resolveRegisteredServer } from './servers.js';
 import { currentLauncher, launcherArtifactUrl, launcherManifestPayload, normalizePlatform, validateLauncherZip } from './launcher-update.js';
 import { createChunkUploadStore, DEFAULT_CHUNK_BYTES, receiveExactBytes } from './artifact-upload.js';
-import { buildServerModBundleZip, cleanupServerModBundle, serverBundleFileName } from './server-bundle.js';
+import { buildServerModBundleZip, cleanupServerModBundle, serverBundleFileName, serverModsForBundle } from './server-bundle.js';
 
 const ADMIN_HTML_V2 = readFileSync(new URL('./admin.html', import.meta.url), 'utf8');
 const WEB_DIST = path.resolve(fileURLToPath(new URL('../../web/dist/', import.meta.url)));
@@ -159,6 +159,10 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
       if (limit && !await consumeRateLimit(store, { key: `${limit.key}:${inspection.ip}`, limit: limit.limit, windowMs: limit.windowMs })) {
         return problem(res, 429, 'RATE_LIMITED', 'Too many requests');
       }
+      // Rate-limited requests already refreshed the snapshot in consumeRateLimit's mutation.
+      if (!limit && (pathname.startsWith('/api/') || pathname === '/status' || pathname === '/metrics')) {
+        await store.refresh?.();
+      }
       if (await handleP1(req, res, { pathname, store, auth, signing, objects: objects || { localDir: objectDir, ready: async () => ({ ok: true, driver: 'local' }), listLocal: async () => [], remove: async () => {} }, metrics: metricsApi, config, requireReview })) return;
       if (req.method === 'GET' && pathname === '/admin-i18n.js') {
         const body = readFileSync(new URL('./admin-i18n.js', import.meta.url));
@@ -246,7 +250,9 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
         if (!config.githubClientId) return problem(res, 503, 'GITHUB_NOT_CONFIGURED', 'GitHub OAuth is not configured');
         const state = await auth.createGithubState(user.id);
         const redirectUri = `${publicBaseUrl.replace(/\/$/, '')}/api/v1/auth/github/callback`;
-        res.writeHead(302, { location: githubAuthorizeUrl({ clientId: config.githubClientId, redirectUri, state }) });
+        const location = githubAuthorizeUrl({ clientId: config.githubClientId, redirectUri, state });
+        if (req.headers.accept === 'application/json') return json(res, 200, { location });
+        res.writeHead(302, { location });
         return res.end();
       }
 
@@ -665,41 +671,43 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
 
       const releaseMatch = pathname.match(/^\/api\/v1\/packs\/([^/]+)\/releases$/);
       if (req.method === 'POST' && releaseMatch) {
-        if (!requirePerm(req, res, 'pack.publish')) return;
-        const snapshot = store.snapshot();
-        const pack = snapshot.packs[releaseMatch[1]];
-        if (!pack) return problem(res, 404, 'PACK_NOT_FOUND', 'ModPack was not found');
-        const releaseNumber = Object.values(snapshot.releases).filter((item) => item.packId === pack.id).length + 1;
-        const previous = activeRelease(snapshot, pack);
-        const unsigned = {
-          schemaVersion: 1,
-          packId: pack.id,
-          packVersion: releaseNumber,
-          gameVersion: pack.gameVersion,
-          issuedAt: now(),
-          mods: expandPackEntries(snapshot, pack.entries, pack.gameVersion).map((entry) => {
-            const version = snapshot.mods[entry.modId].versions[entry.version];
-            normalizeEntryContents(snapshot, entry, requireReview);
-            const overlays = overlaysForPackEntry(snapshot, entry, (sha) => artifactPublicUrl(sha, config, artifactBase));
-            return {
-              id: entry.modId,
-              version: entry.version,
-              required: entry.required !== false,
-              containsDll: version.containsDll,
-              requiresRestart: version.requiresRestart,
-              installSide: normalizeInstallSide(version.installSide),
-              installRoots: version.installRoots,
-              size: version.artifactSize,
-              sha256: version.artifactSha,
-              url: artifactPublicUrl(version.artifactSha, config, artifactBase),
-              ...(overlays.length ? { overlays } : {})
-            };
-          })
-        };
-        const manifest = await signing.signObject(unsigned);
-        const principal = auth.principal(req);
+        const principal = requirePerm(req, res, 'pack.publish');
+        if (!principal) return;
         const body = await readJson(req, 32 * 1024).catch(() => ({}));
-        const release = await store.mutate((draft) => {
+        const release = await store.mutate(async (draft) => {
+          const pack = draft.packs[releaseMatch[1]];
+          if (!pack) return null;
+          let releaseNumber = 1;
+          for (const item of Object.values(draft.releases)) {
+            if (item.packId === pack.id) releaseNumber = Math.max(releaseNumber, Number(item.packVersion) + 1);
+          }
+          if (!Number.isSafeInteger(releaseNumber)) throw Object.assign(new Error('Invalid pack version'), { code: 'VALIDATION' });
+          const previous = activeRelease(draft, pack);
+          const manifest = await signing.signObject({
+            schemaVersion: 1,
+            packId: pack.id,
+            packVersion: releaseNumber,
+            gameVersion: pack.gameVersion,
+            issuedAt: now(),
+            mods: expandPackEntries(draft, pack.entries, pack.gameVersion).map((entry) => {
+              const version = draft.mods[entry.modId].versions[entry.version];
+              normalizeEntryContents(draft, entry, requireReview);
+              const overlays = overlaysForPackEntry(draft, entry, (sha) => artifactPublicUrl(sha, config, artifactBase));
+              return {
+                id: entry.modId,
+                version: entry.version,
+                required: entry.required !== false,
+                containsDll: version.containsDll,
+                requiresRestart: version.requiresRestart,
+                installSide: normalizeInstallSide(version.installSide),
+                installRoots: version.installRoots,
+                size: version.artifactSize,
+                sha256: version.artifactSha,
+                url: artifactPublicUrl(version.artifactSha, config, artifactBase),
+                ...(overlays.length ? { overlays } : {})
+              };
+            })
+          });
           const releaseId = id('rel');
           const value = {
             id: releaseId,
@@ -720,6 +728,7 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
           recordAudit(draft, { actor: principal?.username || principal?.id, action: 'release.publish', target: releaseId, reason: body.reason, details: { packId: pack.id, packVersion: releaseNumber, diff: value.diff } });
           return value;
         });
+        if (!release) return problem(res, 404, 'PACK_NOT_FOUND', 'ModPack was not found');
         return json(res, 201, release);
       }
 
@@ -1044,18 +1053,17 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
       if (req.method === 'POST' && bundleMatch) {
         const principal = requireUser(req, res);
         if (!principal) return;
-        const current = store.snapshot().servers[bundleMatch[1]];
+        const snapshot = store.snapshot();
+        const current = snapshot.servers[bundleMatch[1]];
         if (!current) return problem(res, 404, 'SERVER_NOT_FOUND', 'Server was not found');
         if (!can(principal, 'server.manage') && current.ownerId !== principal.id) {
           return problem(res, 403, 'FORBIDDEN', 'You can only download a bundle for your own servers');
         }
         const body = await readJson(req, 32 * 1024);
-        const snapshot = store.snapshot();
         const pack = snapshot.packs[current.packId];
         const release = pack && activeRelease(snapshot, pack);
         if (!release?.manifest) throw Object.assign(new Error('Server pack has no published release'), { code: 'VALIDATION' });
         let token = typeof body.token === 'string' ? body.token : '';
-        let rotated = false;
         if (token && tokenHash(token) !== current.tokenHash) {
           if (body.rotateToken !== true) throw Object.assign(new Error('Server token does not match. Pass rotateToken to issue a new one'), { code: 'VALIDATION' });
           token = '';
@@ -1063,23 +1071,8 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
         if (!token && body.rotateToken !== true) {
           throw Object.assign(new Error('Pass the current ServerToken or rotateToken to build a complete server.config.json'), { code: 'VALIDATION' });
         }
-        if (!token) {
-          token = randomBytes(32).toString('base64url');
-          rotated = true;
-          const updated = await store.mutate((draft) => {
-            const server = draft.servers[current.id];
-            if (!server) return null;
-            server.tokenHash = tokenHash(token);
-            server.updatedAt = now();
-            recordAudit(draft, { actor: principal.username || principal.id, action: 'server.bundle', target: server.id, details: { packId: server.packId, packVersion: release.packVersion, rotateToken: true } });
-            return true;
-          });
-          if (!updated) return problem(res, 404, 'SERVER_NOT_FOUND', 'Server was not found');
-        } else {
-          await store.mutate((draft) => {
-            recordAudit(draft, { actor: principal.username || principal.id, action: 'server.bundle', target: current.id, details: { packId: current.packId, packVersion: release.packVersion, rotateToken: false } });
-          });
-        }
+        const rotated = !token;
+        if (rotated) token = randomBytes(32).toString('base64url');
         const pluginConfig = pluginServerConfig({
           baseUrl: publicBaseUrl,
           serverId: current.id,
@@ -1096,6 +1089,26 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
         try {
           const info = await stat(bundle.zipPath);
           const fileName = serverBundleFileName(current, pack, release.packVersion);
+          if (res.destroyed) return;
+          const updated = await store.mutate((draft) => {
+            const server = draft.servers[current.id];
+            if (!server) return false;
+            const livePack = draft.packs[server.packId];
+            const liveRelease = activeRelease(draft, livePack);
+            if (server.tokenHash !== current.tokenHash || server.ownerId !== current.ownerId ||
+                server.packId !== current.packId || livePack?.gameVersion !== pack.gameVersion ||
+                liveRelease?.id !== release.id ||
+                serverModsForBundle(draft, liveRelease, { requireReview })[0]?.sha256 !== serverModsForBundle(snapshot, release, { requireReview })[0]?.sha256) {
+              throw Object.assign(new Error('Server or plugin changed during bundle creation. Retry the download.'), { code: 'CONFLICT' });
+            }
+            if (rotated) {
+              server.tokenHash = tokenHash(token);
+              server.updatedAt = now();
+            }
+            recordAudit(draft, { actor: principal.username || principal.id, action: 'server.bundle', target: server.id, details: { packId: server.packId, packVersion: release.packVersion, rotateToken: rotated } });
+            return true;
+          });
+          if (!updated) return problem(res, 404, 'SERVER_NOT_FOUND', 'Server was not found');
           res.writeHead(200, {
             'content-type': 'application/zip',
             'content-length': info.size,
@@ -1187,12 +1200,18 @@ export function createApp({ store, signing, dataDir, adminToken, allowBootstrapA
         const body = await readJson(req, maxDiagnosticBytes);
         requireFields(body, ['sessionId', 'side', 'gameVersion', 'stage']);
         const event = prepareDiagnostic({ ...body, id: id('diag'), occurredAt: body.occurredAt || now(), receivedAt: now() });
-        const fingerprint = await store.mutate((draft) => ingestDiagnostic(draft, event));
-        const success = event.exceptionType === 'Success' || event.stage === 'successful_session' || event.stage === 'plugin_initialized';
-        metricsApi.observe(success ? 'syncOk' : 'crashes');
-        const crashGate = shouldBlockInstalls(store.snapshot(), { threshold: config.crashRateBlockThreshold, minSamples: config.crashRateMinSamples });
-        if (crashGate.blocked) notify(config.webhookUrl, { type: 'crash-rate', ...crashGate }).catch(() => {});
-        return json(res, 202, { accepted: true, eventId: event.id, fingerprint: event.fingerprint, conclusion: fingerprint.conclusion });
+        const policy = { threshold: config.crashRateBlockThreshold, minSamples: config.crashRateMinSamples };
+        const { conclusion, gate } = await store.mutate((draft) => {
+          const checkThreshold = config.webhookUrl && !shouldBlockInstalls(draft, policy).alert;
+          const fingerprint = ingestDiagnostic(draft, event);
+          return { conclusion: fingerprint.conclusion, gate: checkThreshold ? shouldBlockInstalls(draft, policy) : null };
+        });
+        const outcome = diagnosticOutcome(event);
+        if (outcome === 'success') metricsApi.observe('syncOk');
+        else if (outcome === 'crash') metricsApi.observe('crashes');
+        else if (event.stage === 'pack_sync_failed') metricsApi.observe('syncFail');
+        if (gate?.alert) notify(config.webhookUrl, { type: 'crash-rate', ...gate }).catch(() => {});
+        return json(res, 202, { accepted: true, eventId: event.id, fingerprint: event.fingerprint, conclusion });
       }
 
       if (req.method === 'GET' && pathname === '/api/v1/diagnostics/summary') {
