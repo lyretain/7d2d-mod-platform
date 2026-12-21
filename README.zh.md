@@ -1,6 +1,6 @@
 # Hordepin
 
-[English](README.md) · 简体中文 · [MIT 许可证](LICENSE)
+[English](README.md) · 简体中文 · [MITNC-1.0 许可证](LICENSE)
 
 **Hordepin** 是七日杀（7 Days to Die）Mod 的分发与同步平台。服主发布已签名的 ModPack，玩家可在启动游戏前同步，也可由客户端插件在连接时同步。两端各自安装本端专用和共享的模组。名字取 horde（尸潮）与 pin（固定）：固定平台公钥，并通过握手核对服务器要求的 Pack。
 
@@ -190,15 +190,15 @@ CI 检查整次推送或 PR 的差异。插件、项目元数据、插件构建�
 
 只有使用 Compose 的 `full` profile 才会拉取 MinIO 镜像。本仓库不内嵌 MinIO 源码。
 
-## 开源协议与商业化
+## 许可证与商业化
 
 版权 © 2026 Lyretain。赞助：[AICOCLOUD](https://aicocloud.com/)。
 
-本软件以 [MIT License](LICENSE) 发布。**就本仓库自己的源码而言**，你可以自由使用、修改、托管和出售副本（包括闭源二次开发），只需保留版权与许可声明。
+本软件以 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布。MITNC-1.0 属于源码可用（source-available）许可，不是 OSI 定义的开源许可。**就本仓库自己的源码而言**，LICENSE 中定义的除外方以外的被许可人可以自由使用、修改、托管和出售副本（包括闭源二次开发），但须保留版权声明、许可声明以及第 2 节。
 
 这**不等于**「围绕七日杀做生意一定合法」。还要单独看这些边界：
 
-1. **本仓库代码（MIT）** — 自己部署、卖技术支持、卖托管、甚至把这份代码闭源改装后再卖，许可证都允许。
+1. **本仓库代码（MITNC-1.0）** — 自己部署、卖技术支持、卖托管、甚至把这份代码闭源改装后再卖，对非除外方而言许可证允许。Anthropic 排除条款及其他条件见 LICENSE。
 2. **七日杀本体** — 游戏、DLL、美术和商标归 The Fun Pimps。不要分发 `Assembly-CSharp.dll` 等游戏文件。若要收费（卖 Mod、卖服、做公共市场），先读他们的 EULA / Allocation 条款。
 3. **他人制作的 Mod** — 每个 ZIP 都需要作者的再分发授权。后台「确认许可证」只是运营开关，不能代替授权。转售别人的 Mod 通常要有明确的商业授权。
 4. **上表依赖** — Vue、Vite、Tailwind、Lucide、TailAdmin 社区版都是宽松许可。不要拷贝 TailAdmin Pro 资源。若自建 MinIO，遵守 MinIO 自己的协议。

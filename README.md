@@ -1,6 +1,6 @@
 # Hordepin
 
-[简体中文文档](README.zh.md) · English · [MIT License](LICENSE)
+[简体中文文档](README.zh.md) · English · [MITNC-1.0 License](LICENSE)
 
 **Hordepin** is a 7 Days to Die mod distribution and sync platform. Hosts publish signed ModPacks. Players can sync before launch or use the client plugin when connecting. Each side installs its own mods plus the shared ones. The name combines *horde* with *pin* (pinned platform keys and the server’s required pack).
 
@@ -169,11 +169,11 @@ MinIO is only pulled if you start the `full` Compose profile. This repo does not
 
 Copyright © 2026 Lyretain. Sponsored by [AICOCLOUD](https://aicocloud.com/).
 
-This software is released under the [MIT License](LICENSE). For **this repository’s own source code**, that means you may use, modify, host, and sell copies, including closed-source forks, as long as you keep the copyright and permission notice.
+This software is released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). MITNC-1.0 is source-available rather than OSI open source. For **this repository’s own source code**, licensees other than the Excluded Parties defined in LICENSE may use, modify, host, and sell copies, including closed-source forks, as long as they keep the copyright notice, this permission notice, and Section 2.
 
 That does **not** automatically make a 7DTD-related business legal. Separate rules still apply:
 
-1. **This codebase (MIT)** — hosting the API, selling support, or charging for your own deployment of this software is allowed by the license.
+1. **This codebase (MITNC-1.0)** — hosting the API, selling support, or charging for your own deployment of this software is allowed by the license for parties that are not Excluded Parties. See LICENSE for the Anthropic exclusion and the other conditions.
 2. **7 Days to Die** — the game, its DLLs, art, and trademarks belong to The Fun Pimps. Do not ship `Assembly-CSharp.dll` or other game files. Read their EULA and allocation terms before charging for anything that depends on the game (paid mods, paid servers, or a public marketplace).
 3. **Third-party Mods** — each ZIP needs a redistribution right from its author. The admin “license confirmed” checkbox is an operational control, not a substitute for those rights. Selling other people’s Mods usually requires an explicit commercial grant.
 4. **Dependencies above** — Vue, Vite, Tailwind, Lucide, and TailAdmin community are permissive. Do not copy TailAdmin Pro assets. If you run MinIO, follow MinIO’s own license.
