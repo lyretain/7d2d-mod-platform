@@ -4,7 +4,7 @@
 
 ## 简体中文
 
-感谢你帮助改进 Hordepin。项目接受缺陷修复、文档、测试、翻译和经过讨论的新功能。提交代码即表示你同意按本仓库的 MIT 许可证授权你的贡献。
+感谢你帮助改进 Hordepin。项目接受缺陷修复、文档、测试、翻译和经过讨论的新功能。提交代码即表示你同意按本仓库的 MITNC-1.0 许可证授权你的贡献。
 
 ### 开始之前
 
@@ -57,7 +57,7 @@ npm run start:ui
 
 ## English
 
-Thank you for improving Hordepin. Bug fixes, documentation, tests, translations, and discussed features are welcome. By submitting code, you agree to license your contribution under this repository's MIT License.
+Thank you for improving Hordepin. Bug fixes, documentation, tests, translations, and discussed features are welcome. By submitting code, you agree to license your contribution under this repository's MITNC-1.0 License.
 
 ### Before you start
 
